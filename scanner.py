@@ -5,6 +5,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import pandas as pd
 import requests
@@ -19,6 +20,7 @@ st.set_page_config(
 )
 
 DEFAULT_CS2_WALLET = "0xc9bfc7986767173b4f1c3fc9b2c6b255fc7381c0"
+DEFAULT_TIER1_KW = "PGL, IEM, BLAST, Major, Thunderpick, ESL Pro League, EWC"
 
 DATA_API_BASE = "https://data-api.polymarket.com"
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
@@ -32,51 +34,23 @@ PARTIAL_EXIT_RATIO = 0.85    # Cảnh báo nếu ví gốc đã xả >15% vốn 
 
 EVM_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 
+# Fallback khi Gamma API tạm thời không trả về event_id
 TEAM_ALIASES = {
-    "vp": "virtus.pro",
-    "baks": "baks esports",
-    "nxs": "nexus",
-    "ic.a": "inner circle academy",
-    "ice": "inner circle esports",
-    "ef": "eternal fire",
-    "g1": "genone",
-    "bca": "betclic apogee esports",
-    "priv": "private",
-    "ntr": "nuclear tigeres",
-    "pha": "phantom",
-    "all": "alliance",
-    "bcg": "bc.game esports",
-    "sng": "sangal",
-    "g2.a": "g2 ares",
-    "vit": "vitality",
-    "prv": "parivision",
-    "pv": "parivision",
-    "pvision": "parivision",
-    "fal": "team falcons",
-    "tl": "liquid",
-    "mglz": "themongolz",
-    "lg": "luminosity",
-    "lgc": "legacy",
-    "fnc": "fnatic",
-    "hero": "heroic",
-    "imp": "imperial",
-    "aur": "aurora gaming",
-    "bb": "betboom team",
-    "ts": "spirit",
-    "team spirit": "spirit",
-    "navi": "natus vincere",
-    "ast": "astralis",
-    "gls": "galorys",
-    "bar": "barca",
-    "den": "dendele cs",
-    "100t": "100 thieves",
-    "gre": "grêmio esports",
-    "tdp": "turma do pagode",
-    "fut": "fut esports",
-    "sin": "sinners",
-    "fly": "flyquest",
-    "jjh": "jijiehao",
-    "wc": "wildcard",
+    "vp": "virtus.pro", "baks": "baks esports", "nxs": "nexus",
+    "ic.a": "inner circle academy", "ice": "inner circle esports",
+    "ef": "eternal fire", "g1": "genone", "bca": "betclic apogee esports",
+    "priv": "private", "ntr": "nuclear tigeres", "pha": "phantom",
+    "all": "alliance", "bcg": "bc.game esports", "sng": "sangal",
+    "g2.a": "g2 ares", "vit": "vitality", "prv": "parivision",
+    "pv": "parivision", "pvision": "parivision", "fal": "team falcons",
+    "tl": "liquid", "mglz": "themongolz", "lg": "luminosity",
+    "lgc": "legacy", "fnc": "fnatic", "hero": "heroic",
+    "imp": "imperial", "aur": "aurora gaming", "bb": "betboom team",
+    "ts": "spirit", "team spirit": "spirit", "navi": "natus vincere",
+    "ast": "astralis", "gls": "galorys", "bar": "barca",
+    "den": "dendele cs", "100t": "100 thieves", "gre": "grêmio esports",
+    "tdp": "turma do pagode", "fut": "fut esports", "sin": "sinners",
+    "fly": "flyquest", "jjh": "jijiehao", "wc": "wildcard",
 }
 
 
@@ -90,7 +64,7 @@ def get_http_session() -> requests.Session:
     sess.headers.update(
         {
             "Accept": "application/json",
-            "User-Agent": "Polymarket-CS2-Scanner/2.1",
+            "User-Agent": "Polymarket-CS2-Scanner/2.2-Tiered",
         }
     )
     return sess
@@ -111,72 +85,36 @@ def load_persisted_amounts(active_keys: set[str] | None = None) -> dict[str, flo
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                if isinstance(data, dict):
-                    for k, v in data.items():
-                        try:
-                            saved[str(k)] = float(v)
-                        except Exception:
-                            saved[str(k)] = -1.0
-                elif isinstance(data, list):
-                    for x in data:
-                        saved[str(x)] = -1.0
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    try:
+                        saved[str(k)] = float(v)
+                    except Exception:
+                        saved[str(k)] = -1.0
+            elif isinstance(data, list):
+                for x in data:
+                    saved[str(x)] = -1.0
         except Exception:
             pass
 
-    qp_raw = st.query_params.get("entered", "")
-    if isinstance(qp_raw, list):
-        qp_raw = ",".join(qp_raw)
-    if qp_raw and active_keys:
-        hash_to_amt: dict[str, float] = {}
-        for item in str(qp_raw).split(","):
-            item = item.strip()
-            if not item:
-                continue
-            if ":" in item:
-                h_part, a_part = item.split(":", 1)
-                try:
-                    hash_to_amt[h_part.strip()] = float(a_part)
-                except Exception:
-                    hash_to_amt[h_part.strip()] = -1.0
-            else:
-                hash_to_amt[item] = -1.0
-
-        for k in active_keys:
-            h = short_hash(k)
-            if h in hash_to_amt and k not in saved:
-                saved[k] = hash_to_amt[h]
+    if active_keys is not None:
+        return {k: v for k, v in saved.items() if k in active_keys}
     return saved
 
 
 def persist_entered_amounts(
-    entered_amounts: dict[str, float],
+    entered_map: dict[str, float],
     active_keys: set[str] | None = None,
 ) -> None:
+    """Lưu trạng thái các vị thế đã vào xuống file JSON cục bộ."""
+    to_save = (
+        {k: round(float(v), 2) for k, v in entered_map.items() if k in active_keys}
+        if active_keys is not None
+        else {k: round(float(v), 2) for k, v in entered_map.items()}
+    )
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(dict(sorted(entered_amounts.items())), f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
-
-    try:
-        if entered_amounts:
-            target_keys = (
-                (set(entered_amounts.keys()) & active_keys)
-                if active_keys
-                else set(entered_amounts.keys())
-            )
-            tokens = sorted(
-                f"{short_hash(k)}:{entered_amounts[k]:.2f}"
-                for k in target_keys
-                if entered_amounts.get(k, 0.0) != 0.0
-            )
-            if tokens:
-                st.query_params["entered"] = ",".join(tokens)
-            elif "entered" in st.query_params:
-                del st.query_params["entered"]
-        else:
-            if "entered" in st.query_params:
-                del st.query_params["entered"]
+            json.dump(to_save, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
@@ -192,7 +130,7 @@ def fetch_positions_by_status(
     sess = get_http_session()
     results: list[dict] = []
     w_clean = wallet.lower().strip()
-    params: dict = {
+    params: dict[str, Any] = {
         "user": w_clean,
         "status": status,
         "limit": page_limit,
@@ -230,30 +168,6 @@ def fetch_positions_by_status(
     return results
 
 
-def _extract_gamma_market_meta(m: dict, fetched_at: float) -> dict:
-    events = m.get("events") or []
-    ev_title = ""
-    ev_slug = ""
-    ev_start = None
-    if isinstance(events, list) and events:
-        ev_title = str(events[0].get("title") or "").strip()
-        ev_slug = str(events[0].get("slug") or "").strip()
-        ev_start = events[0].get("startTime") or events[0].get("gameStartTime")
-    if not ev_title:
-        ev_title = str(m.get("question") or "").strip()
-    if not ev_slug:
-        ev_slug = str(m.get("slug") or "").strip()
-
-    game_start = m.get("gameStartTime") or m.get("eventStartTime") or ev_start
-    return {
-        "event_title": ev_title,
-        "event_slug": ev_slug,
-        "question": str(m.get("question") or "").strip(),
-        "game_start_time": game_start,
-        "fetched_at": fetched_at,
-    }
-
-
 def _needs_gamma_refresh(cid: str, cache: dict[str, dict], now_ts: float) -> bool:
     if not cid or cid not in cache:
         return True
@@ -261,10 +175,36 @@ def _needs_gamma_refresh(cid: str, cache: dict[str, dict], now_ts: float) -> boo
     fetched_at = float(meta.get("fetched_at") or 0.0)
     if (now_ts - fetched_at) > GAMMA_CACHE_TTL_SECS:
         return True
-    # Tự re-fetch nếu lần trước chưa có game_start_time (CS2 hay cập nhật giờ bắn muộn)
     if meta.get("game_start_time") is None:
         return True
+    if not meta.get("event_id"):
+        return True
     return False
+
+
+def _extract_gamma_record(m: dict, now_ts: float) -> tuple[str, dict]:
+    """Trích xuất event_id, event_title, event_slug, game_start_time từ 1 market Gamma."""
+    cid = str(m.get("conditionId") or m.get("condition_id") or "").strip()
+    events = m.get("events") or []
+    ev = events[0] if (isinstance(events, list) and events and isinstance(events[0], dict)) else {}
+
+    event_id = str(ev.get("id") or m.get("eventId") or "").strip()
+    event_title = str(ev.get("title") or m.get("groupItemTitle") or m.get("question") or "").strip()
+    event_slug = str(ev.get("slug") or m.get("slug") or "").strip()
+    game_start_time = (
+        m.get("gameStartTime")
+        or ev.get("startDate")
+        or m.get("startDate")
+        or ev.get("gameStartTime")
+    )
+
+    return cid, {
+        "event_id": event_id,
+        "event_title": event_title,
+        "event_slug": event_slug,
+        "game_start_time": game_start_time,
+        "fetched_at": now_ts,
+    }
 
 
 def fetch_gamma_events_meta(
@@ -272,95 +212,107 @@ def fetch_gamma_events_meta(
     token_ids: list[str],
     cache: dict[str, dict],
 ) -> dict[str, dict]:
+    """
+    Kéo metadata Gamma theo lô (batch) cho các condition_id / token_id chưa có hoặc hết TTL.
+    Trả về cache đã cập nhật với đầy đủ event_id để khóa chéo giải chặn & kế thừa Tier 1 LAN.
+    """
     sess = get_http_session()
     now_ts = time.time()
 
-    missing_cids = [
-        c for c in dict.fromkeys(condition_ids) if c and _needs_gamma_refresh(c, cache, now_ts)
-    ]
-    fetched_this_round: set[str] = set()
-
-    for i in range(0, len(missing_cids), 40):
-        chunk = missing_cids[i : i + 40]
-        try:
-            resp = sess.get(
-                f"{GAMMA_API_BASE}/markets",
-                params={"condition_ids": ",".join(chunk), "limit": 100},
-                timeout=12,
-            )
-            if resp.ok:
-                markets = resp.json()
-                if isinstance(markets, list):
-                    for m in markets:
-                        cid = str(m.get("conditionId") or m.get("condition_id") or "").strip()
-                        if cid:
-                            cache[cid] = _extract_gamma_market_meta(m, now_ts)
-                            fetched_this_round.add(cid)
-        except Exception:
-            pass
-
-    still_missing_tokens: list[str] = []
-    token_to_cid: dict[str, str] = {}
+    need_cids: list[str] = []
+    cid_to_tid: dict[str, str] = {}
     for cid, tid in zip(condition_ids, token_ids):
-        if cid and cid not in fetched_this_round and _needs_gamma_refresh(cid, cache, now_ts) and tid:
-            still_missing_tokens.append(tid)
-            token_to_cid[tid] = cid
+        if cid and _needs_gamma_refresh(cid, cache, now_ts):
+            if cid not in cid_to_tid:
+                need_cids.append(cid)
+                cid_to_tid[cid] = tid
 
-    for i in range(0, len(still_missing_tokens), 40):
-        chunk = still_missing_tokens[i : i + 40]
+    if not need_cids:
+        return cache
+
+    # 1. Thử kéo theo condition_ids (lô 30)
+    batch_size = 30
+    unresolved_cids: list[str] = []
+    for i in range(0, len(need_cids), batch_size):
+        chunk = need_cids[i : i + batch_size]
+        found_in_chunk: set[str] = set()
         try:
             resp = sess.get(
                 f"{GAMMA_API_BASE}/markets",
-                params={"clob_token_ids": ",".join(chunk), "limit": 100},
+                params={"condition_ids": chunk, "limit": len(chunk) + 10},
                 timeout=12,
             )
             if resp.ok:
-                markets = resp.json()
-                if isinstance(markets, list):
-                    for m in markets:
-                        cid = str(m.get("conditionId") or m.get("condition_id") or "").strip()
-                        raw_tids = m.get("clobTokenIds") or []
-                        if isinstance(raw_tids, str):
-                            try:
-                                raw_tids = json.loads(raw_tids)
-                            except Exception:
-                                raw_tids = []
-                        if not cid:
-                            for t in raw_tids:
-                                if str(t) in token_to_cid:
-                                    cid = token_to_cid[str(t)]
-                                    break
-                        if cid:
-                            cache[cid] = _extract_gamma_market_meta(m, now_ts)
+                data = resp.json()
+                items = data if isinstance(data, list) else (data.get("data") or [])
+                for m in items:
+                    if not isinstance(m, dict):
+                        continue
+                    mcid, rec = _extract_gamma_record(m, now_ts)
+                    if mcid:
+                        cache[mcid] = rec
+                        found_in_chunk.add(mcid)
         except Exception:
             pass
+        for cid in chunk:
+            if cid not in found_in_chunk:
+                unresolved_cids.append(cid)
+
+    # 2. Fallback qua clob_token_ids cho các cid chưa tìm thấy
+    if unresolved_cids:
+        tids_fallback = [cid_to_tid[c] for c in unresolved_cids if cid_to_tid.get(c)]
+        for i in range(0, len(tids_fallback), batch_size):
+            chunk_t = tids_fallback[i : i + batch_size]
+            try:
+                resp = sess.get(
+                    f"{GAMMA_API_BASE}/markets",
+                    params={"clob_token_ids": chunk_t, "limit": len(chunk_t) + 10},
+                    timeout=12,
+                )
+                if resp.ok:
+                    data = resp.json()
+                    items = data if isinstance(data, list) else (data.get("data") or [])
+                    for m in items:
+                        if not isinstance(m, dict):
+                            continue
+                        mcid, rec = _extract_gamma_record(m, now_ts)
+                        if mcid:
+                            cache[mcid] = rec
+            except Exception:
+                pass
 
     return cache
 
 
 def fetch_clob_books(token_ids: list[str]) -> dict[str, dict]:
+    """Kéo sổ lệnh CLOB /books theo lô (POST) cho danh sách token_id."""
+    unique_tids = list(dict.fromkeys(t for t in token_ids if t))
+    if not unique_tids:
+        return {}
+
     sess = get_http_session()
     books_map: dict[str, dict] = {}
-    unique_tids = [t for t in dict.fromkeys(token_ids) if t]
-    for i in range(0, len(unique_tids), 100):
-        chunk = unique_tids[i : i + 100]
+    batch_size = 50
+    for i in range(0, len(unique_tids), batch_size):
+        chunk = unique_tids[i : i + batch_size]
         payload = [{"token_id": tid} for tid in chunk]
         try:
-            resp = sess.post(f"{CLOB_API_BASE}/books", json=payload, timeout=15)
+            resp = sess.post(f"{CLOB_API_BASE}/books", json=payload, timeout=12)
             if resp.ok:
                 data = resp.json()
                 if isinstance(data, list):
-                    for book in data:
-                        aid = str(book.get("asset_id") or book.get("token_id") or "").strip()
-                        if aid:
-                            books_map[aid] = book
+                    for b in data:
+                        if isinstance(b, dict):
+                            aid = str(b.get("asset_id") or b.get("token_id") or "").strip()
+                            if aid:
+                                books_map[aid] = b
         except Exception:
             pass
     return books_map
 
 
 # ======================== PARSING & FILTER LOGIC ========================
-def safe_float(val, default: float = 0.0) -> float:
+def safe_float(val: Any, default: float = 0.0) -> float:
     try:
         if val is None or val == "":
             return default
@@ -370,6 +322,26 @@ def safe_float(val, default: float = 0.0) -> float:
         return default
 
 
+def to_epoch_seconds(raw_ts: Any) -> float | None:
+    """Chuyển đổi timestamp (giây, mili-giây hoặc chuỗi ISO) về epoch seconds UTC."""
+    if raw_ts is None or raw_ts == "":
+        return None
+    try:
+        val = float(raw_ts)
+        if math.isnan(val) or math.isinf(val) or val <= 0:
+            return None
+        return val / 1000.0 if val > 1e11 else val
+    except (ValueError, TypeError):
+        pass
+    try:
+        dt = pd.to_datetime(raw_ts, utc=True)
+        if pd.isna(dt):
+            return None
+        return float(dt.timestamp())
+    except Exception:
+        return None
+
+
 def floor_to_tick(price: float, tick_size: float) -> float:
     """Làm tròn sàn về bội số hợp lệ của tick_size trên CLOB."""
     tick = tick_size if (0.0 < tick_size <= 0.05) else 0.01
@@ -377,31 +349,7 @@ def floor_to_tick(price: float, tick_size: float) -> float:
     return max(tick, min(round(floored, 4), round(1.0 - tick, 4)))
 
 
-def to_epoch_seconds(raw_ts) -> float | None:
-    if not raw_ts:
-        return None
-    try:
-        if isinstance(raw_ts, (int, float)):
-            ts = float(raw_ts)
-            if ts > 1e12:
-                ts /= 1000.0
-            return ts if ts > 0 else None
-        s = str(raw_ts).strip()
-        if s.isdigit():
-            ts = float(s)
-            if ts > 1e12:
-                ts /= 1000.0
-            return ts if ts > 0 else None
-        s_norm = re.sub(r"([+-]\d{2})$", r"\1:00", s.replace("Z", "+00:00"))
-        dt = datetime.fromisoformat(s_norm)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    except Exception:
-        return None
-
-
-def parse_time_info(raw_ts, now_ts: float | None = None) -> tuple[str, float | None]:
+def parse_time_info(raw_ts: Any, now_ts: float | None = None) -> tuple[str, float | None]:
     """Trả về (chuỗi hiển thị thời gian, tuổi tín hiệu tính bằng giờ)."""
     ts = to_epoch_seconds(raw_ts)
     if ts is None:
@@ -461,9 +409,8 @@ def calc_taker_breakeven_price(avg_p: float) -> float:
 
 def calc_dynamic_max_slip(base_slip_cents: float, avg_p: float) -> float:
     """
-    Odds-Adjusted Slippage:
-    Giữ trần trượt giá ở vùng cửa dưới/cân bằng, tự siết chặt ở vùng cửa trên
-    để không mất quá >12% biên lợi nhuận kỳ vọng (1 - P_whale).
+    Odds-Adjusted Slippage: Giữ trần trượt giá ở vùng cửa dưới/cân bằng,
+    tự siết chặt ở vùng cửa trên để không mất >12% biên lợi nhuận kỳ vọng (1 - P_whale).
     """
     if avg_p <= 0.0 or avg_p >= 1.0:
         return base_slip_cents
@@ -477,12 +424,7 @@ def normalize_team_name(name: str) -> str:
 
 
 def extract_team_pair(title: str) -> frozenset[str] | None:
-    clean = re.sub(
-        r"^(Counter-Strike|CS2)\s*:\s*",
-        "",
-        title,
-        flags=re.IGNORECASE,
-    )
+    clean = re.sub(r"^(Counter-Strike|CS2)\s*:\s*", "", title, flags=re.IGNORECASE)
     clean = re.sub(
         r"^(Map\s*\d+\s*Rounds\s*Handicap|Map\s*\d+\s*Winner|Map\s*Handicap|Total\s*Maps|Match\s*Winner|Winner)\s*:\s*",
         "",
@@ -529,6 +471,27 @@ def matches_blocked_rule(
     return False, "", False
 
 
+def matches_tier1_rule(combined_text: str, tier1_keywords: list[str]) -> tuple[bool, str]:
+    """
+    Nhận diện giải Tier 1 LAN bằng word-boundary (tránh nhận nhầm từ con như 'iem' trong chuỗi lạ
+    hoặc 'European Pro League' thay vì 'ESL Pro League').
+    """
+    if not tier1_keywords:
+        return False, ""
+    txt = combined_text.lower()
+    for kw in tier1_keywords:
+        if not kw:
+            continue
+        # Bọc word-boundary cho các từ viết tắt ngắn (<= 4 ký tự)
+        if len(kw) <= 4:
+            if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", txt):
+                return True, kw.upper()
+        else:
+            if kw in txt:
+                return True, kw.title()
+    return False, ""
+
+
 def evaluate_cs2_positions(
     cfg: dict,
     open_positions: list[dict],
@@ -542,9 +505,11 @@ def evaluate_cs2_positions(
     gamma_cache = fetch_gamma_events_meta(all_cids, all_tids, st.session_state["gamma_meta_cache"])
 
     wallet = cfg["wallet"]
-    multiplier = float(cfg["multiplier"])
+    base_multiplier = float(cfg["multiplier"])
     min_user_bet = float(cfg["min_user_bet"])
-    max_user_cap = float(cfg["max_user_cap"])
+    base_max_cap = float(cfg["max_user_cap"])
+    non_t1_factor = float(cfg.get("non_t1_factor", 0.50))
+    max_event_cap = float(cfg.get("max_event_cap", 0.0))  # 0.0 = Tắt trần trận
     max_slippage_cents = float(cfg["max_slippage_cents"])
     drop_warn_cents = float(cfg["drop_warn_cents"])
     min_underdog_prob = int(cfg.get("min_underdog_prob", 35))
@@ -554,10 +519,14 @@ def evaluate_cs2_positions(
     block_live = bool(cfg.get("block_live", True))
     stale_hours_limit = float(cfg.get("stale_hours_limit", 4.0))
     blocked_keywords = cfg["blocked_keywords"]
+    tier1_keywords = cfg.get("tier1_keywords", [])
     now_ts = datetime.now(timezone.utc).timestamp()
 
     parsed_rows: list[dict] = []
+    blocked_event_ids: set[str] = set()
     blocked_team_pairs: set[frozenset[str]] = set()
+    tier1_event_ids: dict[str, str] = {}
+    tier1_team_pairs: dict[frozenset[str], str] = {}
     seen_pos_keys: set[str] = set()
 
     for p in open_positions:
@@ -573,11 +542,23 @@ def evaluate_cs2_positions(
         seen_pos_keys.add(pos_key)
 
         meta = gamma_cache.get(cid, {})
-        ev_title = meta.get("event_title", "")
-        ev_slug = meta.get("event_slug", "")
+        ev_id = str(meta.get("event_id") or "").strip()
+        ev_title = str(meta.get("event_title") or "").strip()
+        ev_slug = str(meta.get("event_slug") or "").strip()
         if not slug and ev_slug:
             slug = ev_slug
         gamma_unverified = not bool(ev_title or ev_slug)
+
+        # Khóa gom nhóm trận đấu chuẩn: ưu tiên Gamma event_id -> event_slug -> Fallback team_pair
+        team_pair = extract_team_pair(title)
+        if ev_id:
+            event_group_key = f"eid:{ev_id}"
+        elif ev_slug:
+            event_group_key = f"slug:{ev_slug}"
+        elif team_pair:
+            event_group_key = "pair:" + "|".join(sorted(team_pair))
+        else:
+            event_group_key = f"cid:{cid}"
 
         start_ts = to_epoch_seconds(meta.get("game_start_time"))
         is_live, secs_to_start, start_countdown = format_start_countdown(start_ts, now_ts)
@@ -589,7 +570,6 @@ def evaluate_cs2_positions(
         if cur_p <= 0 and cur_size > 0 and cur_val > 0:
             cur_p = cur_val / cur_size
 
-        # Vốn lịch sử ban đầu vs vốn đang thực sự nắm giữ (chống sizing theo vị thế đã xả)
         hist_entry_cost = safe_float(
             p.get("entry_cost_usdc") or p.get("initial_value") or p.get("initialValue"),
             0.0,
@@ -619,15 +599,27 @@ def evaluate_cs2_positions(
 
         combined_text = f"{title} | {ev_title} | {slug} | {ev_slug}"
         is_blk, blk_reason, is_league_blk = matches_blocked_rule(combined_text, blocked_keywords)
-        team_pair = extract_team_pair(title)
-        if is_blk and is_league_blk and team_pair:
-            blocked_team_pairs.add(team_pair)
+        is_t1, t1_tag = matches_tier1_rule(combined_text, tier1_keywords)
+
+        if is_blk and is_league_blk:
+            if ev_id:
+                blocked_event_ids.add(ev_id)
+            if team_pair:
+                blocked_team_pairs.add(team_pair)
+
+        if is_t1:
+            if ev_id and ev_id not in tier1_event_ids:
+                tier1_event_ids[ev_id] = t1_tag
+            if team_pair and team_pair not in tier1_team_pairs:
+                tier1_team_pairs[team_pair] = t1_tag
 
         parsed_rows.append(
             {
                 "pos_key": pos_key,
                 "condition_id": cid,
                 "token_id": tid,
+                "event_id": ev_id,
+                "event_group_key": event_group_key,
                 "title": title,
                 "event_title": ev_title,
                 "outcome": outcome,
@@ -648,17 +640,45 @@ def evaluate_cs2_positions(
                 "gamma_unverified": gamma_unverified,
                 "is_blocked_direct": is_blk,
                 "blocked_reason": blk_reason,
+                "is_tier1": is_t1,
+                "tier1_tag": t1_tag,
                 "team_pair": team_pair,
             }
         )
 
-    # Khóa chéo các kèo phụ cùng cặp đội thuộc giải chặn (vd: CCT Europe)
+    # Khóa chéo giải chặn & Kế thừa nhãn Tier 1 LAN qua event_id (fallback sang team_pair)
     for row in parsed_rows:
-        if not row["is_blocked_direct"] and row["team_pair"] and row["team_pair"] in blocked_team_pairs:
-            row["is_blocked_direct"] = True
-            row["blocked_reason"] = "Khóa chéo cặp đội giải chặn"
+        ev_id = row["event_id"]
+        tp = row["team_pair"]
 
-    # Đếm số cửa đang mở thực chất trên cùng condition_id (bỏ qua cid rỗng và xác dust)
+        if not row["is_blocked_direct"]:
+            if ev_id and ev_id in blocked_event_ids:
+                row["is_blocked_direct"] = True
+                row["blocked_reason"] = "Khóa chéo event_id giải chặn"
+            elif tp and tp in blocked_team_pairs:
+                row["is_blocked_direct"] = True
+                row["blocked_reason"] = "Khóa chéo cặp đội giải chặn"
+
+        if not row["is_tier1"]:
+            if ev_id and ev_id in tier1_event_ids:
+                row["is_tier1"] = True
+                row["tier1_tag"] = tier1_event_ids[ev_id]
+            elif tp and tp in tier1_team_pairs:
+                row["is_tier1"] = True
+                row["tier1_tag"] = tier1_team_pairs[tp]
+
+        # Gán hệ số phân tầng vốn (Tier 1 = 100%, Ngoài Tier 1 = non_t1_factor)
+        tier_scale = 1.0 if row["is_tier1"] else non_t1_factor
+        row["tier_scale"] = tier_scale
+        row["eff_multiplier"] = base_multiplier * tier_scale
+        row["eff_max_cap"] = round(base_max_cap * tier_scale, 2)
+        row["tier_badge"] = (
+            f"🏆 T1 ({row['tier1_tag']})"
+            if row["is_tier1"]
+            else f"T2/3 ({int(round(non_t1_factor * 100))}%)"
+        )
+
+    # Đếm số cửa đang mở thực chất trên cùng condition_id (chống Hedge 2 đầu)
     cid_outcomes: dict[str, set[str]] = {}
     for row in parsed_rows:
         if (
@@ -682,7 +702,7 @@ def evaluate_cs2_positions(
             continue
         if block_live and row["is_live"]:
             continue
-        raw_bet = row["entry_cost_usdc"] * multiplier
+        raw_bet = row["entry_cost_usdc"] * row["eff_multiplier"]
         if raw_bet < min_user_bet:
             continue
         avg_p = row["avg_price"]
@@ -694,8 +714,7 @@ def evaluate_cs2_positions(
 
     books_map = fetch_clob_books(candidate_tids)
 
-    valid_list: list[dict] = []
-    slip_list: list[dict] = []
+    passed_rows: list[dict] = []
     hedge_list: list[dict] = []
     blocked_list: list[dict] = []
     rejected_list: list[dict] = []
@@ -705,8 +724,10 @@ def evaluate_cs2_positions(
         cur_p = row["cur_price"]
         avg_p = row["avg_price"]
         active_cost = row["entry_cost_usdc"]
-        raw_bet = active_cost * multiplier
-        final_bet = round(min(raw_bet, max_user_cap), 2)
+        eff_mult = row["eff_multiplier"]
+        eff_cap = row["eff_max_cap"]
+        raw_bet = active_cost * eff_mult
+        final_bet = round(min(raw_bet, eff_cap), 2)
         is_settled = cur_p >= 0.98 or cur_p <= 0.02
 
         # 1. Giải / Thể thức chặn
@@ -722,7 +743,7 @@ def evaluate_cs2_positions(
                 cond_notes.append("Dải 50-60%")
             elif avg_p > (max_fav_prob / 100.0):
                 cond_notes.append(f"> {max_fav_prob}%")
-            row["raw_user_bet"] = round(raw_bet, 2)
+            row["raw_user_bet"] = round(active_cost * base_multiplier, 2)
             row["other_cond"] = (
                 f"Đạt vốn & giá ({row['blocked_reason']})"
                 if not cond_notes
@@ -756,11 +777,12 @@ def evaluate_cs2_positions(
             rejected_list.append(row)
             continue
 
-        # 5. Ngưỡng vốn tối thiểu (theo vốn đang giữ thực tế)
+        # 5. Ngưỡng vốn tối thiểu (sau phân tầng vốn)
         if raw_bet < min_user_bet:
-            min_whale_req = min_user_bet / multiplier if multiplier > 0 else 0
+            min_whale_req = min_user_bet / eff_mult if eff_mult > 0 else 0
             row["reject_reason"] = (
-                f"Vốn đang giữ ${active_cost:,.0f} (< ${min_whale_req:,.0f}) -> ${raw_bet:.2f} < Min ${min_user_bet:.2f}"
+                f"[{row['tier_badge']}] Vốn đang giữ ${active_cost:,.0f} "
+                f"(< ${min_whale_req:,.0f}) -> ${raw_bet:.2f} < Min ${min_user_bet:.2f}"
             )
             rejected_list.append(row)
             continue
@@ -783,7 +805,48 @@ def evaluate_cs2_positions(
             rejected_list.append(row)
             continue
 
-        # 7. Đánh giá sổ lệnh CLOB (Bids + Asks), Trượt giá động, Thanh khoản Taker thực & Stale Guard
+        row["final_user_bet"] = final_bet
+        passed_rows.append(row)
+
+    # Tổng hợp tổng vốn theo từng trận (event_group_key) để gắn nhãn Gộp trận & áp Trần trận nếu bật
+    ev_totals: dict[str, float] = {}
+    ev_counts: dict[str, int] = {}
+    ev_scales: dict[str, float] = {}
+    for row in passed_rows:
+        ek = row["event_group_key"]
+        ev_totals[ek] = ev_totals.get(ek, 0.0) + row["final_user_bet"]
+        ev_counts[ek] = ev_counts.get(ek, 0) + 1
+        ev_scales[ek] = max(ev_scales.get(ek, 0.0), row["tier_scale"])
+
+    if max_event_cap > 0.0:
+        for row in passed_rows:
+            ek = row["event_group_key"]
+            eff_ev_cap = max_event_cap * ev_scales.get(ek, 1.0)
+            tot_ev = ev_totals.get(ek, 0.0)
+            if tot_ev > eff_ev_cap > 0.0:
+                row["final_user_bet"] = round(row["final_user_bet"] * (eff_ev_cap / tot_ev), 2)
+                row["was_event_capped"] = True
+            else:
+                row["was_event_capped"] = False
+        # Tính lại tổng sau khi chia tỷ lệ
+        ev_totals = {}
+        for row in passed_rows:
+            ek = row["event_group_key"]
+            ev_totals[ek] = ev_totals.get(ek, 0.0) + row["final_user_bet"]
+    else:
+        for row in passed_rows:
+            row["was_event_capped"] = False
+
+    valid_list: list[dict] = []
+    slip_list: list[dict] = []
+
+    for row in passed_rows:
+        avg_p = row["avg_price"]
+        cur_p = row["cur_price"]
+        active_cost = row["entry_cost_usdc"]
+        final_bet = row["final_user_bet"]
+        ek = row["event_group_key"]
+
         eff_max_slip_cents = calc_dynamic_max_slip(max_slippage_cents, avg_p)
         max_limit_price = min(avg_p + (eff_max_slip_cents / 100.0), 0.99)
         max_limit_cents = round(max_limit_price * 100.0, 1)
@@ -812,6 +875,9 @@ def evaluate_cs2_positions(
         )
 
         notes: list[str] = []
+        if ev_counts.get(ek, 1) >= 2:
+            cap_txt = " [Đã ép trần]" if row["was_event_capped"] else ""
+            notes.append(f"🔥 Gộp trận ({ev_counts[ek]} chân • ${ev_totals[ek]:.0f}{cap_txt})")
         if row["is_partial_exit"]:
             exit_pct = (1.0 - active_cost / max(row["hist_entry_cost_usdc"], 1.0)) * 100.0
             notes.append(f"⚠️ Ví đã xả ~{exit_pct:.0f}% vị thế")
@@ -842,7 +908,6 @@ def evaluate_cs2_positions(
         drop_cents = round((avg_p - exec_price) * 100.0, 1)
         is_slippage_over = (not is_empty_ask) and (slippage_cents > eff_max_slip_cents)
 
-        # Kiểm tra độ trễ tín hiệu (Stale Signal Guard)
         last_age_h = row.get("last_age_hours")
         is_stale_chasing = (
             last_age_h is not None
@@ -852,7 +917,6 @@ def evaluate_cs2_positions(
         if row["secs_to_start"] is None and last_age_h is not None and last_age_h >= 12.0:
             notes.append("⚠️ Thiếu giờ bắn & Tín hiệu >12h — Check Live kỹ")
 
-        # Tính giá kê Limit Maker tối ưu (bám top Bid + 1 tick, luôn < Best Ask, làm tròn sàn theo tick_size)
         if is_stale_chasing:
             raw_rec = min(avg_p, max_limit_price)
             if not is_empty_ask:
@@ -869,7 +933,6 @@ def evaluate_cs2_positions(
         rec_limit_price = floor_to_tick(raw_rec, tick_size)
         rec_limit_cents = round(rec_limit_price * 100.0, 1)
 
-        # Điều kiện Taker thực tế: giá Best Ask <= hòa vốn VÀ độ sâu dưới mức hòa vốn đủ cho final_bet
         is_taker_price_ok = (not is_empty_ask) and (exec_price <= taker_be_price + 1e-6)
         is_taker_ok = is_taker_price_ok and (taker_liq_usdc >= final_bet)
 
@@ -888,10 +951,8 @@ def evaluate_cs2_positions(
 
         if last_age_h is not None and last_age_h > stale_hours_limit and not is_stale_chasing:
             notes.append(f"⏳ Ví dừng gom {last_age_h:.1f}h trước")
-
         if drop_cents > drop_warn_cents:
             notes.append(f"⚠️ Tụt >{drop_warn_cents:.0f}¢")
-
         if not is_empty_ask and not is_slippage_over and avail_liq_usdc < final_bet:
             notes.append(f"💧 Ask mỏng (${avail_liq_usdc:.2f})")
 
@@ -901,7 +962,6 @@ def evaluate_cs2_positions(
             min_limit_usdc = 5.0 * max(rec_limit_price, 0.01)
             notes.append(f"⚠️ Limit cần >=5sh (~${min_limit_usdc:.2f})")
 
-        row["final_user_bet"] = final_bet
         row["best_bid_price"] = best_bid
         row["exec_price"] = exec_price
         row["slippage_cents"] = slippage_cents
@@ -933,11 +993,7 @@ def apply_scale_in_state(
     entered_amounts: dict[str, float],
     min_user_bet: float,
 ) -> tuple[pd.DataFrame, bool]:
-    """
-    Tính toán trạng thái Scale-In (DCA) cho từng dòng:
-    - Nếu đã vào trước đó và ví gốc bơm thêm làm delta_bet >= min_user_bet:
-      tự động bỏ tick 'entered', hiển thị 'bet_to_place = delta_bet' và gắn nhãn '➕ BƠM THÊM'.
-    """
+    """Tính toán trạng thái Scale-In (DCA) cho từng dòng."""
     if df.empty:
         return df, False
 
@@ -1010,7 +1066,7 @@ with st.sidebar:
     ).strip()
 
     cs2_mult = st.number_input(
-        "Hệ số nhân vốn",
+        "Hệ số nhân vốn (Tier 1 = 100%)",
         min_value=0.00001,
         max_value=1.0,
         value=0.00100,
@@ -1027,13 +1083,40 @@ with st.sidebar:
         key="min_cs2",
     )
     cs2_max_cap = c2.number_input(
-        "Trần tối đa ($)",
+        "Trần / kèo ($)",
         min_value=1.0,
         value=20.00,
         step=1.0,
         key="max_cs2",
     )
 
+    st.divider()
+    st.subheader("🏆 Phân Tầng Vốn (Tiering)")
+    cs2_non_t1_factor = st.slider(
+        "Hệ số giải ngoài Tier 1",
+        min_value=0.10,
+        max_value=1.00,
+        value=0.50,
+        step=0.10,
+        key="nt1_factor_cs2",
+        help="Mặc định 0.50: giải ngoài Tier 1 tự giảm một nửa cả hệ số nhân lẫn trần/kèo.",
+    )
+    cs2_tier1_kw = st.text_input(
+        "Từ khóa giải Tier 1 LAN (100% size)",
+        value=DEFAULT_TIER1_KW,
+        key="t1_kw_cs2",
+        help="Tự động kế thừa nhãn Tier 1 sang các kèo phụ (Map Handicap, Map 1...) cùng event_id.",
+    )
+    cs2_max_event_cap = st.number_input(
+        "Trần tối đa / 1 trận ($, 0 = Tắt)",
+        min_value=0.0,
+        value=0.0,
+        step=5.0,
+        key="ev_cap_cs2",
+        help="Để 0 để không giới hạn trận gộp nhiều chân (P1 tối ưu lợi nhuận). Nhập >0 nếu muốn ép trần cả trận.",
+    )
+
+    st.divider()
     cs2_slip = st.slider(
         "Trượt giá Maker cơ sở (¢)",
         0.5,
@@ -1060,7 +1143,6 @@ with st.sidebar:
         35,
         5,
         key="min_prob_cs2",
-        help="Mặc định 35% để tránh phương sai cực đoan và phụ thuộc outlier ở nhóm cửa dưới sâu.",
     )
     cs2_max_fav = st.slider(
         "Chặn kèo chắc ăn trên (%)",
@@ -1069,7 +1151,6 @@ with st.sidebar:
         70,
         5,
         key="fav_cs2",
-        help="Mặc định 70%: trên mức này tỷ lệ thưởng/rủi ro mỏng, dễ bị phí 5% & trượt giá ăn mòn.",
     )
     cs2_block_50_60 = st.checkbox("Chặn dải 50% – 60%", value=True, key="b5060_cs2")
     detect_hedge = st.checkbox("Chặn kèo ví gốc Hedge 2 đầu", value=True, key="hedge_cs2")
@@ -1077,7 +1158,6 @@ with st.sidebar:
         "Chặn kèo đã Live (qua gameStartTime)",
         value=True,
         key="live_cs2",
-        help="Lấy giờ bắt đầu thực tế từ Gamma API (tự làm mới mỗi 20p) để loại kèo đã vào trận.",
     )
     cs2_blocked_kw = st.text_input(
         "Giải / thể thức chặn (cách nhau dấu phẩy)",
@@ -1085,9 +1165,15 @@ with st.sidebar:
         key="blk_cs2",
     )
 
-    cs2_min_whale = cs2_min_bet / cs2_mult if cs2_mult > 0 else 0
-    cs2_max_whale = cs2_max_cap / cs2_mult if cs2_mult > 0 else 0
-    st.caption(f"Ngưỡng vốn ví gốc: **${cs2_min_whale:,.0f} – ${cs2_max_whale:,.0f}**")
+    t1_min_w = cs2_min_bet / cs2_mult if cs2_mult > 0 else 0
+    t1_max_w = cs2_max_cap / cs2_mult if cs2_mult > 0 else 0
+    nt1_mult = cs2_mult * cs2_non_t1_factor
+    nt1_min_w = cs2_min_bet / nt1_mult if nt1_mult > 0 else 0
+    nt1_cap = cs2_max_cap * cs2_non_t1_factor
+    st.caption(
+        f"• **Tier 1:** ví `${t1_min_w:,.0f}–${t1_max_w:,.0f}` → `${cs2_min_bet:.0f}–${cs2_max_cap:.0f}`\n"
+        f"• **Khác ({int(round(cs2_non_t1_factor * 100))}%):** ví `${nt1_min_w:,.0f}–${t1_max_w:,.0f}` → `${cs2_min_bet:.0f}–${nt1_cap:.0f}`"
+    )
 
     st.divider()
     if st.session_state["entered_amounts"]:
@@ -1107,6 +1193,9 @@ current_cfg = {
     "multiplier": cs2_mult,
     "min_user_bet": cs2_min_bet,
     "max_user_cap": cs2_max_cap,
+    "non_t1_factor": cs2_non_t1_factor,
+    "tier1_keywords": [k.strip().lower() for k in cs2_tier1_kw.split(",") if k.strip()],
+    "max_event_cap": cs2_max_event_cap,
     "max_slippage_cents": cs2_slip,
     "drop_warn_cents": cs2_drop_warn,
     "stale_hours_limit": cs2_stale_hours,
@@ -1152,7 +1241,7 @@ if scan_clicked or st.session_state["scan_results"] is None:
 
 if st.session_state["last_scan_time"]:
     w_addr = (st.session_state["scan_results"] or {}).get("wallet", "")
-    w_badge = f" • Ví: `{w_addr[:8]}...{w_addr[-4:]}`" if w_addr else ""
+    w_badge = f" • Ví: {w_addr[:8]}...{w_addr[-4:]}" if w_addr else ""
     col_time.info(f"🕒 Cập nhật: **{st.session_state['last_scan_time']}**{w_badge}")
 
 res = st.session_state["scan_results"]
@@ -1205,6 +1294,7 @@ if res is not None:
             [
                 "pos_key",
                 "entered",
+                "tier_badge",
                 "title",
                 "outcome",
                 "bet_to_place",
@@ -1236,6 +1326,7 @@ if res is not None:
             hide_index=True,
             column_order=[
                 "entered",
+                "tier_badge",
                 "title",
                 "outcome",
                 "bet_to_place",
@@ -1257,70 +1348,27 @@ if res is not None:
             ],
             column_config={
                 "entered": st.column_config.CheckboxColumn("✅ Đã vào", default=False),
+                "tier_badge": st.column_config.TextColumn("Hạng giải", width="small"),
                 "title": st.column_config.TextColumn("Trận đấu / Kèo", width="medium"),
                 "outcome": st.column_config.TextColumn("Cửa chọn", width="small"),
-                "bet_to_place": st.column_config.NumberColumn(
-                    "Vào kỳ này ($)",
-                    format="$%.2f",
-                    help="Số tiền cần vào mới hoặc bơm thêm khi ví gốc DCA.",
-                ),
-                "final_user_bet": st.column_config.NumberColumn(
-                    "Tổng mục tiêu ($)",
-                    format="$%.2f",
-                    help="Tổng quy mô vốn mục tiêu ứng với vị thế ví gốc đang thực giữ.",
-                ),
+                "bet_to_place": st.column_config.NumberColumn("Vào kỳ này ($)", format="$%.2f"),
+                "final_user_bet": st.column_config.NumberColumn("Tổng mục tiêu ($)", format="$%.2f"),
                 "action_note": st.column_config.TextColumn("Chế độ khớp lệnh", width="medium"),
                 "avg_price": st.column_config.NumberColumn("Giá ví gốc (¢)", format="%.1f¢"),
                 "best_bid_price": st.column_config.NumberColumn("Best Bid (¢)", format="%.1f¢"),
                 "exec_price": st.column_config.NumberColumn("Best Ask (¢)", format="%.1f¢"),
                 "slippage_cents": st.column_config.NumberColumn("Trượt giá (¢)", format="%+.1f¢"),
-                "taker_be_cents": st.column_config.NumberColumn(
-                    "⚡ Hòa vốn Taker (¢)",
-                    format="%.1f¢",
-                    help="Best Ask <= mức này (và đủ thanh khoản Taker) mới nên bấm mua ngay (đã trừ phí Sports 5%).",
-                ),
-                "rec_limit_cents": st.column_config.NumberColumn(
-                    "🎯 Giá kê Limit (¢)",
-                    format="%.1f¢",
-                    help="Giá Bid tối ưu bám top Bid + 1 tick, luôn < Best Ask và làm tròn đúng tick_size.",
-                ),
-                "max_limit_cents": st.column_config.NumberColumn(
-                    "🛑 Trần Maker (¢)",
-                    format="%.1f¢",
-                    help="Trần trượt giá động theo tỷ lệ cược.",
-                ),
-                "taker_liq_usdc": st.column_config.NumberColumn(
-                    "Thanh khoản Taker ($)",
-                    format="$%.2f",
-                    help="Tổng thanh khoản Ask nằm dưới hoặc bằng giá hòa vốn Taker.",
-                ),
+                "taker_be_cents": st.column_config.NumberColumn("⚡ Hòa vốn Taker (¢)", format="%.1f¢"),
+                "rec_limit_cents": st.column_config.NumberColumn("🎯 Giá kê Limit (¢)", format="%.1f¢"),
+                "max_limit_cents": st.column_config.NumberColumn("🛑 Trần Maker (¢)", format="%.1f¢"),
+                "taker_liq_usdc": st.column_config.NumberColumn("Thanh khoản Taker ($)", format="$%.2f"),
                 "avail_liq_usdc": st.column_config.NumberColumn("Thanh khoản Ask ($)", format="$%.2f"),
                 "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví đang giữ ($)", format="$%,.0f"),
                 "start_countdown": st.column_config.TextColumn("Giờ bắn", width="small"),
                 "last_buy_ago": st.column_config.TextColumn("Cập nhật", width="small"),
                 "url": st.column_config.LinkColumn("Polymarket", display_text="Mở kèo ↗"),
             },
-            disabled=[
-                "pos_key",
-                "title",
-                "outcome",
-                "bet_to_place",
-                "final_user_bet",
-                "action_note",
-                "avg_price",
-                "best_bid_price",
-                "exec_price",
-                "slippage_cents",
-                "taker_be_cents",
-                "rec_limit_cents",
-                "max_limit_cents",
-                "taker_liq_usdc",
-                "avail_liq_usdc",
-                "entry_cost_usdc",
-                "start_countdown",
-                "last_buy_ago",
-                "url",
-            ],
+            disabled=[c for c in disp_valid.columns if c != "entered"],
         )
 
         new_checked_valid = set(edited_valid.loc[edited_valid["entered"], "pos_key"].tolist())
@@ -1343,6 +1391,7 @@ if res is not None:
             [
                 "pos_key",
                 "entered",
+                "tier_badge",
                 "title",
                 "outcome",
                 "bet_to_place",
@@ -1372,6 +1421,7 @@ if res is not None:
             hide_index=True,
             column_order=[
                 "entered",
+                "tier_badge",
                 "title",
                 "outcome",
                 "bet_to_place",
@@ -1391,6 +1441,7 @@ if res is not None:
             ],
             column_config={
                 "entered": st.column_config.CheckboxColumn("✅ Đã kê Limit", default=False),
+                "tier_badge": st.column_config.TextColumn("Hạng giải", width="small"),
                 "title": st.column_config.TextColumn("Trận đấu / Kèo", width="medium"),
                 "outcome": st.column_config.TextColumn("Cửa chọn", width="small"),
                 "bet_to_place": st.column_config.NumberColumn("Vào kỳ này ($)", format="$%.2f"),
@@ -1408,25 +1459,7 @@ if res is not None:
                 "last_buy_ago": st.column_config.TextColumn("Cập nhật", width="small"),
                 "url": st.column_config.LinkColumn("Polymarket", display_text="Mở kèo ↗"),
             },
-            disabled=[
-                "pos_key",
-                "title",
-                "outcome",
-                "bet_to_place",
-                "final_user_bet",
-                "action_note",
-                "avg_price",
-                "best_bid_price",
-                "exec_price",
-                "slippage_cents",
-                "taker_be_cents",
-                "rec_limit_cents",
-                "max_limit_cents",
-                "entry_cost_usdc",
-                "start_countdown",
-                "last_buy_ago",
-                "url",
-            ],
+            disabled=[c for c in disp_slip.columns if c != "entered"],
         )
 
         new_checked_slip = set(edited_slip.loc[edited_slip["entered"], "pos_key"].tolist())
@@ -1466,7 +1499,7 @@ if res is not None:
             },
         )
 
-    # --- MỤC 4: BẢNG THEO DÕI RIÊNG GIẢI / THỂ THỨC CHẶN (FORWARD-TEST MONITOR) ---
+    # --- MỤC 4: BẢNG THEO DÕI RIÊNG GIẢI / THỂ THỨC CHẶN ---
     if not blocked_df.empty:
         st.subheader(f"🚫 4. Bảng Theo Dõi Riêng: Giải / Thể Thức Chặn ({len(blocked_df)})")
         disp_blk = blocked_df[
@@ -1505,7 +1538,7 @@ if res is not None:
     if not rejected_df.empty:
         with st.expander(f"⚪ 5. Xem Danh Sách Kèo Đã Loại Bỏ ({len(rejected_df)})", expanded=False):
             disp_rej = rejected_df[
-                ["title", "outcome", "entry_cost_usdc", "avg_price", "cur_price", "reject_reason"]
+                ["tier_badge", "title", "outcome", "entry_cost_usdc", "avg_price", "cur_price", "reject_reason"]
             ].copy()
             disp_rej["avg_price"] = (disp_rej["avg_price"] * 100.0).round(1)
             disp_rej["cur_price"] = (disp_rej["cur_price"] * 100.0).round(1)
@@ -1514,6 +1547,7 @@ if res is not None:
                 use_container_width=True,
                 hide_index=True,
                 column_config={
+                    "tier_badge": "Hạng giải",
                     "title": "Trận đấu",
                     "outcome": "Cửa",
                     "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví đang giữ ($)", format="$%,.0f"),
