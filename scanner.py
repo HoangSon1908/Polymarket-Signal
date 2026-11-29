@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
 import streamlit as st
 
 # ======================== CONFIG & CONSTANTS ========================
@@ -24,6 +25,10 @@ GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 CLOB_API_BASE = "https://clob.polymarket.com"
 STATE_FILE = "scanner_state.json"
 VN_TZ = timezone(timedelta(hours=7))
+
+GAMMA_CACHE_TTL_SECS = 1200  # 20 phút tự làm mới metadata / gameStartTime
+HEDGE_MIN_LEG_USDC = 100.0   # Bỏ qua xác dust < $100 khi phát hiện Hedge 2 đầu
+PARTIAL_EXIT_RATIO = 0.85    # Cảnh báo nếu ví gốc đã xả >15% vốn ban đầu
 
 EVM_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 
@@ -75,6 +80,22 @@ TEAM_ALIASES = {
 }
 
 
+@st.cache_resource
+def get_http_session() -> requests.Session:
+    """Tái sử dụng kết nối HTTP Keep-Alive để giảm độ trễ TLS handshake."""
+    sess = requests.Session()
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    sess.headers.update(
+        {
+            "Accept": "application/json",
+            "User-Agent": "Polymarket-CS2-Scanner/2.1",
+        }
+    )
+    return sess
+
+
 # ======================== PERSISTENCE HELPERS (SCALE-IN READY) ========================
 def short_hash(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
@@ -83,7 +104,7 @@ def short_hash(key: str) -> str:
 def load_persisted_amounts(active_keys: set[str] | None = None) -> dict[str, float]:
     """
     Trả về dict {pos_key: entered_usdc}.
-    Giá trị -1.0 biểu thị dữ liệu legacy (đã vào trước khi nâng cấp Scale-In, sẽ tự đồng bộ bằng target_bet).
+    Giá trị -1.0 biểu thị dữ liệu legacy (tự đồng bộ sang target_bet hiện tại).
     """
     saved: dict[str, float] = {}
     if os.path.exists(STATE_FILE):
@@ -168,6 +189,7 @@ def fetch_positions_by_status(
     page_limit: int = 500,
 ) -> list[dict]:
     """Kéo vị thế theo chuẩn Polymarket Data API v2 (Cursor-only, không dùng offset)."""
+    sess = get_http_session()
     results: list[dict] = []
     w_clean = wallet.lower().strip()
     params: dict = {
@@ -178,7 +200,7 @@ def fetch_positions_by_status(
     seen_cursors: set[str] = set()
 
     for _ in range(max_pages):
-        resp = requests.get(f"{DATA_API_BASE}/v2/positions", params=params, timeout=15)
+        resp = sess.get(f"{DATA_API_BASE}/v2/positions", params=params, timeout=15)
         if resp.status_code == 429:
             time.sleep(1.5)
             continue
@@ -208,7 +230,7 @@ def fetch_positions_by_status(
     return results
 
 
-def _extract_gamma_market_meta(m: dict) -> dict:
+def _extract_gamma_market_meta(m: dict, fetched_at: float) -> dict:
     events = m.get("events") or []
     ev_title = ""
     ev_slug = ""
@@ -228,7 +250,21 @@ def _extract_gamma_market_meta(m: dict) -> dict:
         "event_slug": ev_slug,
         "question": str(m.get("question") or "").strip(),
         "game_start_time": game_start,
+        "fetched_at": fetched_at,
     }
+
+
+def _needs_gamma_refresh(cid: str, cache: dict[str, dict], now_ts: float) -> bool:
+    if not cid or cid not in cache:
+        return True
+    meta = cache[cid]
+    fetched_at = float(meta.get("fetched_at") or 0.0)
+    if (now_ts - fetched_at) > GAMMA_CACHE_TTL_SECS:
+        return True
+    # Tự re-fetch nếu lần trước chưa có game_start_time (CS2 hay cập nhật giờ bắn muộn)
+    if meta.get("game_start_time") is None:
+        return True
+    return False
 
 
 def fetch_gamma_events_meta(
@@ -236,11 +272,18 @@ def fetch_gamma_events_meta(
     token_ids: list[str],
     cache: dict[str, dict],
 ) -> dict[str, dict]:
-    missing_cids = [c for c in dict.fromkeys(condition_ids) if c and c not in cache]
+    sess = get_http_session()
+    now_ts = time.time()
+
+    missing_cids = [
+        c for c in dict.fromkeys(condition_ids) if c and _needs_gamma_refresh(c, cache, now_ts)
+    ]
+    fetched_this_round: set[str] = set()
+
     for i in range(0, len(missing_cids), 40):
         chunk = missing_cids[i : i + 40]
         try:
-            resp = requests.get(
+            resp = sess.get(
                 f"{GAMMA_API_BASE}/markets",
                 params={"condition_ids": ",".join(chunk), "limit": 100},
                 timeout=12,
@@ -251,21 +294,22 @@ def fetch_gamma_events_meta(
                     for m in markets:
                         cid = str(m.get("conditionId") or m.get("condition_id") or "").strip()
                         if cid:
-                            cache[cid] = _extract_gamma_market_meta(m)
+                            cache[cid] = _extract_gamma_market_meta(m, now_ts)
+                            fetched_this_round.add(cid)
         except Exception:
             pass
 
-    still_missing_tokens = []
+    still_missing_tokens: list[str] = []
     token_to_cid: dict[str, str] = {}
     for cid, tid in zip(condition_ids, token_ids):
-        if cid and cid not in cache and tid:
+        if cid and cid not in fetched_this_round and _needs_gamma_refresh(cid, cache, now_ts) and tid:
             still_missing_tokens.append(tid)
             token_to_cid[tid] = cid
 
     for i in range(0, len(still_missing_tokens), 40):
         chunk = still_missing_tokens[i : i + 40]
         try:
-            resp = requests.get(
+            resp = sess.get(
                 f"{GAMMA_API_BASE}/markets",
                 params={"clob_token_ids": ",".join(chunk), "limit": 100},
                 timeout=12,
@@ -287,7 +331,7 @@ def fetch_gamma_events_meta(
                                     cid = token_to_cid[str(t)]
                                     break
                         if cid:
-                            cache[cid] = _extract_gamma_market_meta(m)
+                            cache[cid] = _extract_gamma_market_meta(m, now_ts)
         except Exception:
             pass
 
@@ -295,13 +339,14 @@ def fetch_gamma_events_meta(
 
 
 def fetch_clob_books(token_ids: list[str]) -> dict[str, dict]:
+    sess = get_http_session()
     books_map: dict[str, dict] = {}
     unique_tids = [t for t in dict.fromkeys(token_ids) if t]
     for i in range(0, len(unique_tids), 100):
         chunk = unique_tids[i : i + 100]
         payload = [{"token_id": tid} for tid in chunk]
         try:
-            resp = requests.post(f"{CLOB_API_BASE}/books", json=payload, timeout=15)
+            resp = sess.post(f"{CLOB_API_BASE}/books", json=payload, timeout=15)
             if resp.ok:
                 data = resp.json()
                 if isinstance(data, list):
@@ -323,6 +368,13 @@ def safe_float(val, default: float = 0.0) -> float:
         return default if math.isnan(f) or math.isinf(f) else f
     except Exception:
         return default
+
+
+def floor_to_tick(price: float, tick_size: float) -> float:
+    """Làm tròn sàn về bội số hợp lệ của tick_size trên CLOB."""
+    tick = tick_size if (0.0 < tick_size <= 0.05) else 0.01
+    floored = math.floor((price + 1e-9) / tick) * tick
+    return max(tick, min(round(floored, 4), round(1.0 - tick, 4)))
 
 
 def to_epoch_seconds(raw_ts) -> float | None:
@@ -397,7 +449,8 @@ def format_start_countdown(start_ts: float | None, now_ts: float) -> tuple[bool,
 def calc_taker_breakeven_price(avg_p: float) -> float:
     """
     Tính giá Ask tối đa để lệnh Taker hòa vốn sau phí Sports 5% * p * (1 - p):
-    p_whale / p_ask = 1.05 - 0.05 * p_ask  =>  p_ask = 10.5 - sqrt(110.25 - 20 * p_whale)
+    p_ask + 0.05 * p_ask * (1 - p_ask) = p_whale
+    => p_ask = 10.5 - sqrt(110.25 - 20 * p_whale)
     """
     if avg_p <= 0.0:
         return 0.01
@@ -409,7 +462,7 @@ def calc_taker_breakeven_price(avg_p: float) -> float:
 def calc_dynamic_max_slip(base_slip_cents: float, avg_p: float) -> float:
     """
     Odds-Adjusted Slippage:
-    Giữ nguyên trần trượt giá ở vùng cửa dưới/cân bằng, tự siết chặt ở vùng cửa trên
+    Giữ trần trượt giá ở vùng cửa dưới/cân bằng, tự siết chặt ở vùng cửa trên
     để không mất quá >12% biên lợi nhuận kỳ vọng (1 - P_whale).
     """
     if avg_p <= 0.0 or avg_p >= 1.0:
@@ -536,17 +589,23 @@ def evaluate_cs2_positions(
         if cur_p <= 0 and cur_size > 0 and cur_val > 0:
             cur_p = cur_val / cur_size
 
-        entry_cost = safe_float(
+        # Vốn lịch sử ban đầu vs vốn đang thực sự nắm giữ (chống sizing theo vị thế đã xả)
+        hist_entry_cost = safe_float(
             p.get("entry_cost_usdc") or p.get("initial_value") or p.get("initialValue"),
             0.0,
         )
-        if entry_cost <= 0 and cur_size > 0 and avg_p > 0:
-            entry_cost = cur_size * avg_p
+        live_holding_cost = cur_size * avg_p if (cur_size > 0 and avg_p > 0) else 0.0
+        active_cost = live_holding_cost if live_holding_cost > 0 else hist_entry_cost
+        is_partial_exit = (
+            hist_entry_cost > 0
+            and live_holding_cost > 0
+            and live_holding_cost < hist_entry_cost * PARTIAL_EXIT_RATIO
+        )
 
         realized_pnl = safe_float(p.get("realized_pnl") or p.get("realizedPnl"), 0.0)
         unrealized_pnl = safe_float(p.get("unrealized_pnl") or p.get("unrealizedPnl"), 0.0)
-        if unrealized_pnl == 0.0 and cur_val > 0 and entry_cost > 0:
-            unrealized_pnl = cur_val - entry_cost
+        if unrealized_pnl == 0.0 and cur_val > 0 and active_cost > 0:
+            unrealized_pnl = cur_val - active_cost
         total_pnl = realized_pnl + unrealized_pnl
 
         last_ts = (
@@ -576,7 +635,10 @@ def evaluate_cs2_positions(
                 "url": url,
                 "avg_price": avg_p,
                 "cur_price": cur_p,
-                "entry_cost_usdc": entry_cost,
+                "cur_value": cur_val,
+                "entry_cost_usdc": active_cost,
+                "hist_entry_cost_usdc": hist_entry_cost,
+                "is_partial_exit": is_partial_exit,
                 "total_pnl": total_pnl,
                 "last_buy_ago": last_ago_str,
                 "last_age_hours": last_age_hours,
@@ -590,22 +652,28 @@ def evaluate_cs2_positions(
             }
         )
 
-    # Khóa chéo các kèo phụ (Map 1/2, Handicap...) cùng cặp đội thuộc giải chặn (vd: CCT Europe)
+    # Khóa chéo các kèo phụ cùng cặp đội thuộc giải chặn (vd: CCT Europe)
     for row in parsed_rows:
         if not row["is_blocked_direct"] and row["team_pair"] and row["team_pair"] in blocked_team_pairs:
             row["is_blocked_direct"] = True
             row["blocked_reason"] = "Khóa chéo cặp đội giải chặn"
 
-    # Đếm số cửa đang mở trên cùng condition_id
+    # Đếm số cửa đang mở thực chất trên cùng condition_id (bỏ qua cid rỗng và xác dust)
     cid_outcomes: dict[str, set[str]] = {}
     for row in parsed_rows:
-        if not row["is_blocked_direct"]:
+        if (
+            not row["is_blocked_direct"]
+            and row["condition_id"]
+            and (row["entry_cost_usdc"] >= HEDGE_MIN_LEG_USDC or row["cur_value"] >= 10.0)
+        ):
             cid_outcomes.setdefault(row["condition_id"], set()).add(row["outcome"])
 
     # Gom danh sách token đạt toàn bộ quy tắc để kéo CLOB /books 1 lần duy nhất
     candidate_tids: list[str] = []
     for row in parsed_rows:
-        row["cid_outcome_cnt"] = len(cid_outcomes.get(row["condition_id"], set()))
+        row["cid_outcome_cnt"] = (
+            len(cid_outcomes.get(row["condition_id"], set())) if row["condition_id"] else 0
+        )
         if row["is_blocked_direct"]:
             continue
         if detect_hedge and row["cid_outcome_cnt"] >= 2:
@@ -636,12 +704,12 @@ def evaluate_cs2_positions(
     for row in parsed_rows:
         cur_p = row["cur_price"]
         avg_p = row["avg_price"]
-        entry_cost = row["entry_cost_usdc"]
-        raw_bet = entry_cost * multiplier
+        active_cost = row["entry_cost_usdc"]
+        raw_bet = active_cost * multiplier
         final_bet = round(min(raw_bet, max_user_cap), 2)
         is_settled = cur_p >= 0.98 or cur_p <= 0.02
 
-        # 1. Giải / Thể thức chặn (CCT Europe, BO1, BO5 + Khóa chéo giải đấu)
+        # 1. Giải / Thể thức chặn
         if row["is_blocked_direct"]:
             cond_notes = []
             if is_settled:
@@ -688,11 +756,11 @@ def evaluate_cs2_positions(
             rejected_list.append(row)
             continue
 
-        # 5. Ngưỡng vốn tối thiểu
+        # 5. Ngưỡng vốn tối thiểu (theo vốn đang giữ thực tế)
         if raw_bet < min_user_bet:
             min_whale_req = min_user_bet / multiplier if multiplier > 0 else 0
             row["reject_reason"] = (
-                f"Vốn ví ${entry_cost:,.0f} (< ${min_whale_req:,.0f}) -> ${raw_bet:.2f} < Min ${min_user_bet:.2f}"
+                f"Vốn đang giữ ${active_cost:,.0f} (< ${min_whale_req:,.0f}) -> ${raw_bet:.2f} < Min ${min_user_bet:.2f}"
             )
             rejected_list.append(row)
             continue
@@ -715,7 +783,7 @@ def evaluate_cs2_positions(
             rejected_list.append(row)
             continue
 
-        # 7. Đánh giá sổ lệnh CLOB, Trượt giá động, Hòa vốn Taker & Stale Signal Guard
+        # 7. Đánh giá sổ lệnh CLOB (Bids + Asks), Trượt giá động, Thanh khoản Taker thực & Stale Guard
         eff_max_slip_cents = calc_dynamic_max_slip(max_slippage_cents, avg_p)
         max_limit_price = min(avg_p + (eff_max_slip_cents / 100.0), 0.99)
         max_limit_cents = round(max_limit_price * 100.0, 1)
@@ -737,7 +805,16 @@ def evaluate_cs2_positions(
                 parsed_asks.append((ap, asz))
         parsed_asks.sort(key=lambda x: x[0])
 
+        bids_raw = book.get("bids") or []
+        best_bid = max(
+            (safe_float(b.get("price"), 0.0) for b in bids_raw if safe_float(b.get("size"), 0.0) > 0),
+            default=0.0,
+        )
+
         notes: list[str] = []
+        if row["is_partial_exit"]:
+            exit_pct = (1.0 - active_cost / max(row["hist_entry_cost_usdc"], 1.0)) * 100.0
+            notes.append(f"⚠️ Ví đã xả ~{exit_pct:.0f}% vị thế")
         if row["gamma_unverified"]:
             notes.append("⚠️ Chưa xác minh Gamma")
         if row["secs_to_start"] is not None and 0 < row["secs_to_start"] <= 1800:
@@ -750,10 +827,14 @@ def evaluate_cs2_positions(
             avail_liq_usdc = sum(
                 ap * asz for ap, asz in parsed_asks if ap <= max_limit_price + 1e-6
             )
+            taker_liq_usdc = sum(
+                ap * asz for ap, asz in parsed_asks if ap <= taker_be_price + 1e-6
+            )
             exec_price = best_ask
             is_empty_ask = False
         else:
             avail_liq_usdc = 0.0
+            taker_liq_usdc = 0.0
             exec_price = cur_p if (0.02 < cur_p < 0.98) else avg_p
             is_empty_ask = True
 
@@ -769,27 +850,39 @@ def evaluate_cs2_positions(
             and slippage_cents > 0.5
         )
         if row["secs_to_start"] is None and last_age_h is not None and last_age_h >= 12.0:
-            notes.append(f"⚠️ Thiếu giờ bắn & Tín hiệu >12h — Check Live kỹ")
+            notes.append("⚠️ Thiếu giờ bắn & Tín hiệu >12h — Check Live kỹ")
 
-        # Tính giá kê Limit Maker tối ưu (đứng dưới Best Ask 1 tick để 0% phí)
+        # Tính giá kê Limit Maker tối ưu (bám top Bid + 1 tick, luôn < Best Ask, làm tròn sàn theo tick_size)
         if is_stale_chasing:
-            # Tín hiệu cũ + giá đã chạy: chỉ khuyến nghị kê Limit bằng hoặc dưới giá trung bình ví gốc
-            rec_limit_price = max(0.01, min(round(avg_p, 4), max_limit_price))
+            raw_rec = min(avg_p, max_limit_price)
+            if not is_empty_ask:
+                raw_rec = min(raw_rec, exec_price - tick_size)
         elif not is_empty_ask and not is_slippage_over:
-            rec_limit_price = max(0.01, min(round(exec_price - tick_size, 4), max_limit_price))
+            target_bid = (best_bid + tick_size) if best_bid > 0 else (exec_price - tick_size)
+            raw_rec = min(target_bid, exec_price - tick_size, max_limit_price)
         else:
-            rec_limit_price = max_limit_price
+            target_bid = (best_bid + tick_size) if best_bid > 0 else max_limit_price
+            raw_rec = min(target_bid, max_limit_price)
+            if not is_empty_ask:
+                raw_rec = min(raw_rec, exec_price - tick_size)
+
+        rec_limit_price = floor_to_tick(raw_rec, tick_size)
         rec_limit_cents = round(rec_limit_price * 100.0, 1)
 
-        # Gắn nhãn chế độ khớp lệnh
+        # Điều kiện Taker thực tế: giá Best Ask <= hòa vốn VÀ độ sâu dưới mức hòa vốn đủ cho final_bet
+        is_taker_price_ok = (not is_empty_ask) and (exec_price <= taker_be_price + 1e-6)
+        is_taker_ok = is_taker_price_ok and (taker_liq_usdc >= final_bet)
+
         if is_empty_ask:
             notes.insert(0, f"📋 TRỐNG ASK (Kê {rec_limit_cents:.1f}¢)")
         elif is_slippage_over:
             notes.insert(0, f"🟡 KÊ LIMIT CHỜ ({rec_limit_cents:.1f}¢)")
         elif is_stale_chasing:
             notes.insert(0, f"⏳ TÍN HIỆU CŨ ({last_age_h:.1f}h) — KÊ LIMIT ({rec_limit_cents:.1f}¢)")
-        elif exec_price <= taker_be_price + 1e-6:
+        elif is_taker_ok:
             notes.insert(0, "⚡ TAKER OK")
+        elif is_taker_price_ok:
+            notes.insert(0, f"🎯 KÊ LIMIT ({rec_limit_cents:.1f}¢) • Taker mỏng (${taker_liq_usdc:.2f})")
         else:
             notes.insert(0, f"🎯 KÊ LIMIT ({rec_limit_cents:.1f}¢)")
 
@@ -803,18 +896,20 @@ def evaluate_cs2_positions(
             notes.append(f"💧 Ask mỏng (${avail_liq_usdc:.2f})")
 
         est_shares = final_bet / max(rec_limit_price, 0.01)
-        needs_limit = is_empty_ask or is_slippage_over or is_stale_chasing or (exec_price > taker_be_price + 1e-6)
+        needs_limit = is_empty_ask or is_slippage_over or is_stale_chasing or (not is_taker_ok)
         if needs_limit and est_shares < 5.0:
             min_limit_usdc = 5.0 * max(rec_limit_price, 0.01)
             notes.append(f"⚠️ Limit cần >=5sh (~${min_limit_usdc:.2f})")
 
         row["final_user_bet"] = final_bet
+        row["best_bid_price"] = best_bid
         row["exec_price"] = exec_price
         row["slippage_cents"] = slippage_cents
         row["taker_be_cents"] = taker_be_cents
         row["rec_limit_cents"] = rec_limit_cents
         row["max_limit_cents"] = max_limit_cents
         row["avail_liq_usdc"] = round(avail_liq_usdc, 2)
+        row["taker_liq_usdc"] = round(taker_liq_usdc, 2)
         row["base_action_note"] = " | ".join(notes)
 
         if is_slippage_over:
@@ -842,7 +937,6 @@ def apply_scale_in_state(
     Tính toán trạng thái Scale-In (DCA) cho từng dòng:
     - Nếu đã vào trước đó và ví gốc bơm thêm làm delta_bet >= min_user_bet:
       tự động bỏ tick 'entered', hiển thị 'bet_to_place = delta_bet' và gắn nhãn '➕ BƠM THÊM'.
-    - Trả về (df_updated, did_migrate_legacy).
     """
     if df.empty:
         return df, False
@@ -859,7 +953,6 @@ def apply_scale_in_state(
 
         if pk in entered_amounts:
             prev_amt = float(entered_amounts[pk])
-            # Tự động nâng cấp bản ghi legacy (-1.0) sang số vốn mục tiêu hiện tại
             if prev_amt < 0:
                 entered_amounts[pk] = target_bet
                 prev_amt = target_bet
@@ -891,7 +984,6 @@ def apply_scale_in_state(
     out["entered"] = entered_flags
     out["bet_to_place"] = bet_to_place_list
     out["action_note"] = action_notes
-    # Đưa các kèo chưa vào / cần bơm thêm lên đầu bảng
     out = out.sort_values(by=["entered", "bet_to_place"], ascending=[True, False]).reset_index(drop=True)
     return out, did_migrate
 
@@ -968,15 +1060,24 @@ with st.sidebar:
         35,
         5,
         key="min_prob_cs2",
+        help="Mặc định 35% để tránh phương sai cực đoan và phụ thuộc outlier ở nhóm cửa dưới sâu.",
     )
-    cs2_max_fav = st.slider("Chặn kèo chắc ăn trên (%)", 65, 99, 85, 5, key="fav_cs2")
+    cs2_max_fav = st.slider(
+        "Chặn kèo chắc ăn trên (%)",
+        65,
+        99,
+        70,
+        5,
+        key="fav_cs2",
+        help="Mặc định 70%: trên mức này tỷ lệ thưởng/rủi ro mỏng, dễ bị phí 5% & trượt giá ăn mòn.",
+    )
     cs2_block_50_60 = st.checkbox("Chặn dải 50% – 60%", value=True, key="b5060_cs2")
     detect_hedge = st.checkbox("Chặn kèo ví gốc Hedge 2 đầu", value=True, key="hedge_cs2")
     block_live = st.checkbox(
         "Chặn kèo đã Live (qua gameStartTime)",
         value=True,
         key="live_cs2",
-        help="Lấy giờ bắt đầu thực tế từ Gamma API để loại kèo đã vào trận.",
+        help="Lấy giờ bắt đầu thực tế từ Gamma API (tự làm mới mỗi 20p) để loại kèo đã vào trận.",
     )
     cs2_blocked_kw = st.text_input(
         "Giải / thể thức chặn (cách nhau dấu phẩy)",
@@ -1000,6 +1101,25 @@ with st.sidebar:
             st.rerun()
 
 
+# ======================== BUILD CURRENT CONFIG ========================
+current_cfg = {
+    "wallet": cs2_wallet_raw.lower(),
+    "multiplier": cs2_mult,
+    "min_user_bet": cs2_min_bet,
+    "max_user_cap": cs2_max_cap,
+    "max_slippage_cents": cs2_slip,
+    "drop_warn_cents": cs2_drop_warn,
+    "stale_hours_limit": cs2_stale_hours,
+    "min_underdog_prob": cs2_min_prob,
+    "max_fav_prob": cs2_max_fav,
+    "block_50_60": cs2_block_50_60,
+    "detect_hedge": detect_hedge,
+    "block_live": block_live,
+    "blocked_keywords": [k.strip().lower() for k in cs2_blocked_kw.split(",") if k.strip()],
+}
+current_cfg_sig = json.dumps(current_cfg, sort_keys=True)
+
+
 # ======================== MAIN UI ========================
 st.title("🎮 Trạm Quét Tín Hiệu Copy-Trade CS2")
 
@@ -1011,27 +1131,14 @@ if scan_clicked or st.session_state["scan_results"] is None:
         st.error("Địa chỉ ví CS2 chưa đúng định dạng 42 ký tự 0x...")
     else:
         with st.spinner("Đang kéo dữ liệu Polymarket Data API v2, Gamma & Sổ lệnh CLOB..."):
-            cs2_cfg = {
-                "wallet": cs2_wallet_raw.lower(),
-                "multiplier": cs2_mult,
-                "min_user_bet": cs2_min_bet,
-                "max_user_cap": cs2_max_cap,
-                "max_slippage_cents": cs2_slip,
-                "drop_warn_cents": cs2_drop_warn,
-                "stale_hours_limit": cs2_stale_hours,
-                "min_underdog_prob": cs2_min_prob,
-                "max_fav_prob": cs2_max_fav,
-                "block_50_60": cs2_block_50_60,
-                "detect_hedge": detect_hedge,
-                "block_live": block_live,
-                "blocked_keywords": [k.strip().lower() for k in cs2_blocked_kw.split(",") if k.strip()],
-            }
             try:
-                open_pos = fetch_positions_by_status(cs2_cfg["wallet"], "OPEN", max_pages=25, page_limit=500)
-                redeem_pos = fetch_positions_by_status(cs2_cfg["wallet"], "REDEEMABLE", max_pages=1, page_limit=100)
+                open_pos = fetch_positions_by_status(current_cfg["wallet"], "OPEN", max_pages=25, page_limit=500)
+                redeem_pos = fetch_positions_by_status(current_cfg["wallet"], "REDEEMABLE", max_pages=1, page_limit=100)
 
-                res = evaluate_cs2_positions(cs2_cfg, open_pos, redeem_pos)
-                res["wallet"] = cs2_cfg["wallet"]
+                res = evaluate_cs2_positions(current_cfg, open_pos, redeem_pos)
+                res["wallet"] = current_cfg["wallet"]
+                res["cfg_sig"] = current_cfg_sig
+                res["min_user_bet"] = cs2_min_bet
                 st.session_state["scan_results"] = res
                 st.session_state["last_scan_time"] = datetime.now(VN_TZ).strftime("%H:%M:%S %d/%m/%Y (GMT+7)")
 
@@ -1050,9 +1157,13 @@ if st.session_state["last_scan_time"]:
 
 res = st.session_state["scan_results"]
 if res is not None:
+    if res.get("cfg_sig") != current_cfg_sig:
+        st.warning("⚠️ Bạn vừa thay đổi tham số trên Sidebar — hãy bấm **🚀 QUÉT TÍN HIỆU CS2 NGAY** để đồng bộ lại quy mô vốn & bộ lọc.")
+
+    scan_min_bet = float(res.get("min_user_bet", cs2_min_bet))
     entered_map: dict[str, float] = st.session_state["entered_amounts"]
-    valid_df, mig_v = apply_scale_in_state(res["valid"], entered_map, cs2_min_bet)
-    slip_df, mig_s = apply_scale_in_state(res["slip"], entered_map, cs2_min_bet)
+    valid_df, mig_v = apply_scale_in_state(res["valid"], entered_map, scan_min_bet)
+    slip_df, mig_s = apply_scale_in_state(res["slip"], entered_map, scan_min_bet)
 
     hedge_df: pd.DataFrame = res["hedge"].copy()
     blocked_df: pd.DataFrame = res["blocked"].copy()
@@ -1100,11 +1211,13 @@ if res is not None:
                 "final_user_bet",
                 "action_note",
                 "avg_price",
+                "best_bid_price",
                 "exec_price",
                 "slippage_cents",
                 "taker_be_cents",
                 "rec_limit_cents",
                 "max_limit_cents",
+                "taker_liq_usdc",
                 "avail_liq_usdc",
                 "entry_cost_usdc",
                 "start_countdown",
@@ -1113,6 +1226,7 @@ if res is not None:
             ]
         ].copy()
         disp_valid["avg_price"] = (disp_valid["avg_price"] * 100.0).round(1)
+        disp_valid["best_bid_price"] = (disp_valid["best_bid_price"] * 100.0).round(1)
         disp_valid["exec_price"] = (disp_valid["exec_price"] * 100.0).round(1)
 
         edited_valid = st.data_editor(
@@ -1128,11 +1242,13 @@ if res is not None:
                 "final_user_bet",
                 "action_note",
                 "avg_price",
+                "best_bid_price",
                 "exec_price",
                 "slippage_cents",
                 "taker_be_cents",
                 "rec_limit_cents",
                 "max_limit_cents",
+                "taker_liq_usdc",
                 "avail_liq_usdc",
                 "entry_cost_usdc",
                 "start_countdown",
@@ -1151,29 +1267,35 @@ if res is not None:
                 "final_user_bet": st.column_config.NumberColumn(
                     "Tổng mục tiêu ($)",
                     format="$%.2f",
-                    help="Tổng quy mô vốn mục tiêu ứng với vị thế hiện tại của ví gốc.",
+                    help="Tổng quy mô vốn mục tiêu ứng với vị thế ví gốc đang thực giữ.",
                 ),
                 "action_note": st.column_config.TextColumn("Chế độ khớp lệnh", width="medium"),
                 "avg_price": st.column_config.NumberColumn("Giá ví gốc (¢)", format="%.1f¢"),
+                "best_bid_price": st.column_config.NumberColumn("Best Bid (¢)", format="%.1f¢"),
                 "exec_price": st.column_config.NumberColumn("Best Ask (¢)", format="%.1f¢"),
                 "slippage_cents": st.column_config.NumberColumn("Trượt giá (¢)", format="%+.1f¢"),
                 "taker_be_cents": st.column_config.NumberColumn(
                     "⚡ Hòa vốn Taker (¢)",
                     format="%.1f¢",
-                    help="Best Ask <= mức này mới nên bấm mua ngay (đã trừ phí Sports 5%).",
+                    help="Best Ask <= mức này (và đủ thanh khoản Taker) mới nên bấm mua ngay (đã trừ phí Sports 5%).",
                 ),
                 "rec_limit_cents": st.column_config.NumberColumn(
                     "🎯 Giá kê Limit (¢)",
                     format="%.1f¢",
-                    help="Giá Bid tối ưu để đứng đầu sổ lệnh Maker (0% phí) mà không khớp Taker.",
+                    help="Giá Bid tối ưu bám top Bid + 1 tick, luôn < Best Ask và làm tròn đúng tick_size.",
                 ),
                 "max_limit_cents": st.column_config.NumberColumn(
                     "🛑 Trần Maker (¢)",
                     format="%.1f¢",
                     help="Trần trượt giá động theo tỷ lệ cược.",
                 ),
+                "taker_liq_usdc": st.column_config.NumberColumn(
+                    "Thanh khoản Taker ($)",
+                    format="$%.2f",
+                    help="Tổng thanh khoản Ask nằm dưới hoặc bằng giá hòa vốn Taker.",
+                ),
                 "avail_liq_usdc": st.column_config.NumberColumn("Thanh khoản Ask ($)", format="$%.2f"),
-                "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví gốc ($)", format="$%,.0f"),
+                "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví đang giữ ($)", format="$%,.0f"),
                 "start_countdown": st.column_config.TextColumn("Giờ bắn", width="small"),
                 "last_buy_ago": st.column_config.TextColumn("Cập nhật", width="small"),
                 "url": st.column_config.LinkColumn("Polymarket", display_text="Mở kèo ↗"),
@@ -1186,11 +1308,13 @@ if res is not None:
                 "final_user_bet",
                 "action_note",
                 "avg_price",
+                "best_bid_price",
                 "exec_price",
                 "slippage_cents",
                 "taker_be_cents",
                 "rec_limit_cents",
                 "max_limit_cents",
+                "taker_liq_usdc",
                 "avail_liq_usdc",
                 "entry_cost_usdc",
                 "start_countdown",
@@ -1225,6 +1349,7 @@ if res is not None:
                 "final_user_bet",
                 "action_note",
                 "avg_price",
+                "best_bid_price",
                 "exec_price",
                 "slippage_cents",
                 "taker_be_cents",
@@ -1237,6 +1362,7 @@ if res is not None:
             ]
         ].copy()
         disp_slip["avg_price"] = (disp_slip["avg_price"] * 100.0).round(1)
+        disp_slip["best_bid_price"] = (disp_slip["best_bid_price"] * 100.0).round(1)
         disp_slip["exec_price"] = (disp_slip["exec_price"] * 100.0).round(1)
 
         edited_slip = st.data_editor(
@@ -1252,6 +1378,7 @@ if res is not None:
                 "final_user_bet",
                 "action_note",
                 "avg_price",
+                "best_bid_price",
                 "exec_price",
                 "slippage_cents",
                 "taker_be_cents",
@@ -1270,12 +1397,13 @@ if res is not None:
                 "final_user_bet": st.column_config.NumberColumn("Tổng mục tiêu ($)", format="$%.2f"),
                 "action_note": st.column_config.TextColumn("Ghi chú", width="medium"),
                 "avg_price": st.column_config.NumberColumn("Giá ví gốc (¢)", format="%.1f¢"),
+                "best_bid_price": st.column_config.NumberColumn("Best Bid (¢)", format="%.1f¢"),
                 "exec_price": st.column_config.NumberColumn("Best Ask (¢)", format="%.1f¢"),
                 "slippage_cents": st.column_config.NumberColumn("Trượt giá (¢)", format="%+.1f¢"),
                 "taker_be_cents": st.column_config.NumberColumn("⚡ Hòa vốn Taker (¢)", format="%.1f¢"),
                 "rec_limit_cents": st.column_config.NumberColumn("🎯 Giá kê Limit (¢)", format="%.1f¢"),
                 "max_limit_cents": st.column_config.NumberColumn("🛑 Trần Maker (¢)", format="%.1f¢"),
-                "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví gốc ($)", format="$%,.0f"),
+                "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví đang giữ ($)", format="$%,.0f"),
                 "start_countdown": st.column_config.TextColumn("Giờ bắn", width="small"),
                 "last_buy_ago": st.column_config.TextColumn("Cập nhật", width="small"),
                 "url": st.column_config.LinkColumn("Polymarket", display_text="Mở kèo ↗"),
@@ -1288,6 +1416,7 @@ if res is not None:
                 "final_user_bet",
                 "action_note",
                 "avg_price",
+                "best_bid_price",
                 "exec_price",
                 "slippage_cents",
                 "taker_be_cents",
@@ -1328,7 +1457,7 @@ if res is not None:
             column_config={
                 "title": "Trận đấu",
                 "outcome": "Cửa",
-                "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví gốc ($)", format="$%,.0f"),
+                "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví đang giữ ($)", format="$%,.0f"),
                 "raw_user_bet": st.column_config.NumberColumn("Quy đổi ($)", format="$%.2f"),
                 "avg_price": st.column_config.NumberColumn("Giá mua (¢)", format="%.1f¢"),
                 "cur_price": st.column_config.NumberColumn("Giá hiện tại (¢)", format="%.1f¢"),
@@ -1337,7 +1466,7 @@ if res is not None:
             },
         )
 
-    # --- MỤC 4: BẢNG THEO DÕI RIÊNG GIẢI / THỂ THỨC CHẶN ---
+    # --- MỤC 4: BẢNG THEO DÕI RIÊNG GIẢI / THỂ THỨC CHẶN (FORWARD-TEST MONITOR) ---
     if not blocked_df.empty:
         st.subheader(f"🚫 4. Bảng Theo Dõi Riêng: Giải / Thể Thức Chặn ({len(blocked_df)})")
         disp_blk = blocked_df[
@@ -1362,7 +1491,7 @@ if res is not None:
             column_config={
                 "title": "Trận đấu (Chặn)",
                 "outcome": "Cửa",
-                "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví gốc ($)", format="$%,.0f"),
+                "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví đang giữ ($)", format="$%,.0f"),
                 "raw_user_bet": st.column_config.NumberColumn("Quy đổi ($)", format="$%.2f"),
                 "other_cond": "Đánh giá điều kiện khác",
                 "avg_price": st.column_config.NumberColumn("Giá ví gốc (¢)", format="%.1f¢"),
@@ -1387,7 +1516,7 @@ if res is not None:
                 column_config={
                     "title": "Trận đấu",
                     "outcome": "Cửa",
-                    "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví gốc ($)", format="$%,.0f"),
+                    "entry_cost_usdc": st.column_config.NumberColumn("Vốn ví đang giữ ($)", format="$%,.0f"),
                     "avg_price": st.column_config.NumberColumn("Giá mua (¢)", format="%.1f¢"),
                     "cur_price": st.column_config.NumberColumn("Giá hiện tại (¢)", format="%.1f¢"),
                     "reject_reason": "Lý do loại",
