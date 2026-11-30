@@ -19,7 +19,10 @@ st.set_page_config(
 )
 
 DEFAULT_WALLET = "0xc9bfc7986767173b4f1c3fc9b2c6b255fc7381c0"
-TIER1_KEYWORDS = ("pgl", "iem", "blast", "major", "thunderpick", "esl pro league", "ewc")
+DEFAULT_TIER1_KW = (
+    "PGL, IEM, BLAST, Major, Thunderpick, ESL Pro League, EWC, "
+    "FISSURE, StarLadder, BetBoom Dacha"
+)
 
 MIN_PROB = 0.35          # Sàn cửa dưới 35%
 MAX_PROB = 0.70          # Trần cửa trên 70%
@@ -51,7 +54,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "CS2-T1-Scanner/3.1"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "CS2-T1-Scanner/3.2"})
     return sess
 
 
@@ -242,9 +245,11 @@ def calc_taker_be(avg_p: float) -> float:
     return max(0.01, min(10.5 - math.sqrt(max(0.0, 110.25 - 20.0 * avg_p)), 0.99))
 
 
-def match_tier1(text: str) -> str:
+def match_tier1(text: str, tier1_keywords: list[str]) -> str:
     txt = text.lower()
-    for kw in TIER1_KEYWORDS:
+    for kw in tier1_keywords:
+        if not kw:
+            continue
         if len(kw) <= 4:
             if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", txt):
                 return kw.upper()
@@ -284,7 +289,12 @@ def fmt_age(raw_ts: Any, now_ts: float) -> tuple[str, float | None]:
 
 # ======================== CORE SCANNER ENGINE ========================
 def scan_t1_bo3(
-    wallet: str, mult: float, min_bet: float, max_cap: float, open_positions: list[dict]
+    wallet: str,
+    mult: float,
+    min_bet: float,
+    max_cap: float,
+    tier1_keywords: list[str],
+    open_positions: list[dict],
 ) -> dict[str, Any]:
     cids = [str(p.get("condition_id") or p.get("conditionId") or "").strip() for p in open_positions]
     tids = [str(p.get("token_id") or p.get("asset") or "").strip() for p in open_positions]
@@ -337,9 +347,10 @@ def scan_t1_bo3(
                 "cid": cid,
                 "tid": tid,
                 "title": title,
+                "ev_title": ev_title,
                 "outcome": outcome,
                 "url": f"https://polymarket.com/event/{slug}" if slug else "https://polymarket.com",
-                "t1_tag": match_tier1(combined),
+                "t1_tag": match_tier1(combined, tier1_keywords),
                 "is_bo1_bo5": bool(BO1_BO5_RE.search(combined)),
                 "is_side": bool(SIDE_MARKET_RE.search(title)),
                 "avg_p": avg_p,
@@ -363,6 +374,7 @@ def scan_t1_bo3(
     }
 
     passed: list[dict] = []
+    review_non_t1: list[dict] = []
     skipped: list[dict] = []
 
     for r in rows:
@@ -380,9 +392,6 @@ def scan_t1_bo3(
         elif is_hedged:
             gate, reason = "Cửa 1: Vệ sinh", "Ví gốc Hedge 2 đầu"
             funnel["drop_clean"] += 1
-        elif not r["t1_tag"]:
-            gate, reason = "Cửa 2: Giải & Kèo", "Ngoài giải Tier 1"
-            funnel["drop_scope"] += 1
         elif r["is_side"]:
             gate, reason = "Cửa 2: Giải & Kèo", "Kèo phụ (Chỉ đánh BO3 chính)"
             funnel["drop_scope"] += 1
@@ -395,6 +404,14 @@ def scan_t1_bo3(
         elif r["avg_p"] < MIN_PROB or r["avg_p"] > MAX_PROB:
             gate, reason = "Cửa 3: Vốn & Giá", f"Ngoài dải 35–70% ({r['avg_p'] * 100:.1f}¢)"
             funnel["drop_sizing"] += 1
+        elif not r["t1_tag"]:
+            # Đạt sạch mọi điều kiện BO3 (vốn >= Min, giá 35-70%, chưa Live, không Hedge)
+            # nhưng tên giải chưa có trong danh sách T1 -> Đưa vào bảng Kiểm tra để không bỏ sót giải T1 mới
+            r["avg_c"] = round(r["avg_p"] * 100.0, 1)
+            r["est_bet"] = round(min(raw_bet, max_cap), 2)
+            review_non_t1.append(r)
+            funnel["drop_scope"] += 1
+            continue
 
         if reason:
             r["gate"] = gate
@@ -481,9 +498,14 @@ def scan_t1_bo3(
 
         (slip_list if is_over_slip else valid_list).append(r)
 
+    review_df = pd.DataFrame(review_non_t1)
+    if not review_df.empty:
+        review_df = review_df.sort_values("cost", ascending=False).reset_index(drop=True)
+
     return {
         "valid": pd.DataFrame(valid_list),
         "slip": pd.DataFrame(slip_list),
+        "review": review_df,
         "skipped": pd.DataFrame(skipped),
         "funnel": funnel,
     }
@@ -531,6 +553,14 @@ with st.sidebar:
     min_in = c1.number_input("Min ($)", min_value=0.5, value=2.0, step=0.5)
     cap_in = c2.number_input("Trần ($)", min_value=1.0, value=20.0, step=1.0)
 
+    tier1_kw_in = st.text_area(
+        "Từ khóa giải Tier 1 (thêm giải mới tại đây)",
+        value=DEFAULT_TIER1_KW,
+        height=72,
+        help="Nếu thấy giải T1 mới ở bảng Kiểm tra, gõ thêm tên giải cách nhau bởi dấu phẩy rồi bấm Quét lại.",
+    )
+    tier1_kw_list = [k.strip().lower() for k in tier1_kw_in.split(",") if k.strip()]
+
     min_whale = min_in / mult_in if mult_in > 0 else 0
     max_whale = cap_in / mult_in if mult_in > 0 else 0
 
@@ -538,7 +568,6 @@ with st.sidebar:
     st.subheader("🔒 Bộ Lọc Đang Chạy")
     st.markdown(
         f"""
-- **Giải đấu:** Chỉ Tier 1 (`PGL, IEM, BLAST, Major, Thunderpick, ESL Pro, EWC`)
 - **Loại kèo:** Chỉ **Kèo chính BO3** *(bỏ kèo phụ, BO1, BO5)*
 - **Vốn ví gốc:** `${min_whale:,.0f} – ${max_whale:,.0f}` ➔ `${min_in:.0f} – ${cap_in:.0f}`
 - **Dải giá mua:** `35% – 70%` *(mở dải 50–60%)*
@@ -564,23 +593,23 @@ with st.expander("📖 Xem nhanh cơ chế vận hành của Tool (Chỉ đọc)
         "**1. Vệ sinh tín hiệu**\n"
         "- Bỏ kèo đã xong (`0¢`/`100¢`)\n"
         "- Bỏ trận đã vào giờ bắn (`Live`)\n"
-        "- Bỏ trận ví gốc đang đánh `Hedge 2 đầu`"
+        "- Bỏ trận ví gốc đang `Hedge 2 đầu`"
     )
     g2.markdown(
         "**2. Chọn giải & thể thức**\n"
-        "- Chỉ giữ giải **Tier 1 LAN**\n"
-        "- Tắt hoàn toàn giải T2/T3\n"
-        "- Chỉ đánh **BO3 Kèo chính** *(bỏ Map Hcp, Map 1/2, BO1, BO5)*"
+        "- Chỉ đánh **BO3 Kèo chính** *(bỏ kèo phụ, BO1, BO5)*\n"
+        "- Tự động khớp danh sách **Tier 1**\n"
+        "- Trận BO3 đạt vốn & giá nhưng chưa có trong list T1 sẽ hiện ở **Bảng 3** để bạn soi tên giải"
     )
     g3.markdown(
         "**3. Lọc vốn & dải giá**\n"
         "- Ví gốc phải giữ `≥ $2,000`\n"
-        "- Giá mua ví gốc nằm trong `35¢ – 70¢`\n"
-        "- Tự động giới hạn tối đa `$20 / trận`"
+        "- Giá mua ví gốc trong `35¢ – 70¢`\n"
+        "- Giới hạn tối đa `$20 / trận`"
     )
     g4.markdown(
         "**4. Soi sổ lệnh báo cách vào**\n"
-        "- `⚡ MUA NGAY`: Giá Ask rẻ hơn mức hòa vốn phí 5%\n"
+        "- `⚡ MUA NGAY`: Ask rẻ hơn mức hòa vốn phí 5%\n"
         "- `🎯 KÊ LIMIT`: Kê chờ để khỏi mất phí Taker\n"
         "- `🟡 QUÁ TRƯỢT`: Đẩy xuống bảng 2, cấm mua đuổi"
     )
@@ -593,7 +622,9 @@ if b_col.button("🚀 QUÉT TÍN HIỆU NGAY", type="primary", use_container_wid
         with st.spinner("Đang quét Polymarket..."):
             try:
                 raw_open = fetch_open_positions(wallet_in)
-                st.session_state["res"] = scan_t1_bo3(wallet_in.lower(), mult_in, min_in, cap_in, raw_open)
+                st.session_state["res"] = scan_t1_bo3(
+                    wallet_in.lower(), mult_in, min_in, cap_in, tier1_kw_list, raw_open
+                )
                 st.session_state["last_scan"] = datetime.now(VN_TZ).strftime("%H:%M:%S • %d/%m/%Y")
                 active_k = set()
                 for key_df in ("valid", "slip"):
@@ -611,6 +642,7 @@ if res is not None:
     entered_map = st.session_state["entered"]
     valid_df = apply_entered_state(res["valid"], entered_map, min_in)
     slip_df = apply_entered_state(res["slip"], entered_map, min_in)
+    review_df = res.get("review", pd.DataFrame())
     skipped_df = res["skipped"]
     fn = res.get("funnel", {"total_open": 0, "drop_clean": 0, "drop_scope": 0, "drop_sizing": 0})
 
@@ -620,18 +652,18 @@ if res is not None:
     need_cnt = int((~valid_df["entered"]).sum()) if not valid_df.empty else 0
     need_usd = float(valid_df.loc[~valid_df["entered"], "bet_now"].sum()) if not valid_df.empty else 0.0
 
-    m1, m2, m3 = st.columns(3)
-    m1.metric("🟢 Kèo cần vào", f"{need_cnt} / {len(valid_df)}")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("🟢 Kèo T1 cần vào", f"{need_cnt} / {len(valid_df)}")
     m2.metric("💰 Vốn cần vào ($)", f"${need_usd:.2f}")
     m3.metric("🟡 Chờ Limit (quá trượt)", len(slip_df))
+    m4.metric("🔍 BO3 ngoài list T1", len(review_df))
 
-    # Thanh phễu minh bạch quá trình lọc
     st.caption(
         f"**Phễu lọc kỳ này:** Tổng OPEN `{fn['total_open']}` ➔ "
         f"Loại Live/Hedge/Xong `-{fn['drop_clean']}` ➔ "
-        f"Loại Ngoài T1/Kèo phụ/BO1-5 `-{fn['drop_scope']}` ➔ "
+        f"Loại Kèo phụ/BO1-5/Ngoài T1 `-{fn['drop_scope']}` ➔ "
         f"Loại Ngoài 35–70% / <Min `-{fn['drop_sizing']}` ➔ "
-        f"**Đạt chuẩn `{len(valid_df) + len(slip_df)}`** *(Vào ngay: {len(valid_df)} • Chờ Limit: {len(slip_df)})*"
+        f"**Đạt T1 `{len(valid_df) + len(slip_df)}`** *(Chờ soi tên giải: {len(review_df)})*"
     )
 
     def render_table(df_in: pd.DataFrame, key_prefix: str, chk_label: str) -> None:
@@ -673,7 +705,7 @@ if res is not None:
             save_entered(entered_map, active_all)
             st.rerun()
 
-    st.subheader(f"🟢 1. Kèo Hợp Lệ Vào Ngay ({len(valid_df)})")
+    st.subheader(f"🟢 1. Kèo T1 Hợp Lệ Vào Ngay ({len(valid_df)})")
     if valid_df.empty:
         st.info("Chưa có kèo chính Tier 1 BO3 nào đạt điều kiện.")
     else:
@@ -682,6 +714,26 @@ if res is not None:
     if not slip_df.empty:
         st.subheader(f"🟡 2. Quá Trượt Giá — Chỉ Kê Limit Chờ ({len(slip_df)})")
         render_table(slip_df, "slip", "✅ Đã kê")
+
+    if not review_df.empty:
+        st.subheader(f"🔍 3. Kèo BO3 Ngoài Danh Sách T1 — Kiểm Tra Tên Giải ({len(review_df)})")
+        st.caption("Các trận dưới đây đã đạt đủ Vốn & Giá 35–70% nhưng tên giải chưa có trong list Tier 1. Nếu là giải T1 mới, gõ thêm tên giải vào Sidebar rồi bấm Quét lại.")
+        d_rev = review_df[["title", "ev_title", "outcome", "cost", "est_bet", "avg_c", "countdown", "url"]].copy()
+        st.dataframe(
+            d_rev,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "title": st.column_config.TextColumn("Trận BO3", width="medium"),
+                "ev_title": st.column_config.TextColumn("Tên sự kiện (Gamma)", width="medium"),
+                "outcome": st.column_config.TextColumn("Cửa", width="small"),
+                "cost": st.column_config.NumberColumn("Vốn ví", format="$%,.0f"),
+                "est_bet": st.column_config.NumberColumn("Vào nếu là T1", format="$%.2f"),
+                "avg_c": st.column_config.NumberColumn("Giá mua", format="%.1f¢"),
+                "countdown": st.column_config.TextColumn("Giờ bắn", width="small"),
+                "url": st.column_config.LinkColumn("Link", display_text="Mở ↗"),
+            },
+        )
 
     if not skipped_df.empty:
         with st.expander(f"⚪ Xem chi tiết {len(skipped_df)} kèo đã bị lọc bỏ", expanded=False):
