@@ -24,6 +24,11 @@ DEFAULT_TIER1_KW = (
     "FISSURE, StarLadder, BetBoom Dacha"
 )
 
+# Cấu hình hạ đồng bộ 1/4 về Cap $5 (giữ nguyên vùng ví gốc $2,000 - $20,000)
+DEFAULT_MULT = 0.00025
+DEFAULT_MIN_BET = 0.50
+DEFAULT_MAX_CAP = 5.00
+
 MIN_PROB = 0.35          # Sàn cửa dưới 35%
 MAX_PROB = 0.70          # Trần cửa trên 70%
 BASE_SLIP_CENTS = 2.5    # Trượt giá Maker tối đa cơ sở (2.5¢)
@@ -54,7 +59,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "CS2-T1-Scanner/3.2"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "CS2-T1-Scanner/3.3"})
     return sess
 
 
@@ -398,15 +403,14 @@ def scan_t1_bo3(
         elif r["is_bo1_bo5"]:
             gate, reason = "Cửa 2: Giải & Kèo", "Chặn thể thức BO1 / BO5"
             funnel["drop_scope"] += 1
-        elif raw_bet < min_bet:
-            gate, reason = "Cửa 3: Vốn & Giá", f"Vốn nhỏ (${r['cost']:,.0f} → ${raw_bet:.2f} < ${min_bet:.0f})"
+        elif raw_bet < min_bet - 1e-6:
+            gate, reason = "Cửa 3: Vốn & Giá", f"Vốn nhỏ (${r['cost']:,.0f} → ${raw_bet:.2f} < ${min_bet:.2f})"
             funnel["drop_sizing"] += 1
         elif r["avg_p"] < MIN_PROB or r["avg_p"] > MAX_PROB:
             gate, reason = "Cửa 3: Vốn & Giá", f"Ngoài dải 35–70% ({r['avg_p'] * 100:.1f}¢)"
             funnel["drop_sizing"] += 1
         elif not r["t1_tag"]:
-            # Đạt sạch mọi điều kiện BO3 (vốn >= Min, giá 35-70%, chưa Live, không Hedge)
-            # nhưng tên giải chưa có trong danh sách T1 -> Đưa vào bảng Kiểm tra để không bỏ sót giải T1 mới
+            # Đạt sạch mọi điều kiện BO3 nhưng tên giải chưa có trong danh sách T1 -> Đưa vào Bảng 3
             r["avg_c"] = round(r["avg_p"] * 100.0, 1)
             r["est_bet"] = round(min(raw_bet, max_cap), 2)
             review_non_t1.append(r)
@@ -485,6 +489,11 @@ def scan_t1_bo3(
         else:
             tags.append(f"🎯 KÊ LIMIT {rec_lim_c:.1f}¢")
 
+        if target_bet < 1.0:
+            tags.append("⚠️ <$1 sàn")
+        elif rec_lim_p > 0 and (target_bet / rec_lim_p) < 5.0:
+            tags.append("⚠️ <5sh Limit")
+
         if r["is_partial"]:
             tags.append("⚠️ Ví đã xả bớt")
         if r["secs_start"] is not None and 0 < r["secs_start"] <= 1800:
@@ -525,7 +534,7 @@ def apply_entered_state(df: pd.DataFrame, entered: dict[str, float], min_bet: fl
             if delta >= min_bet - 1e-6:
                 flags.append(False)
                 to_place.append(delta)
-                actions.append(f"➕ BƠM +${delta:.2f} (đã vào ${prev:.0f}) | {r['base_action']}")
+                actions.append(f"➕ BƠM +${delta:.2f} (đã vào ${prev:.2f}) | {r['base_action']}")
             else:
                 flags.append(True)
                 to_place.append(0.0)
@@ -548,10 +557,17 @@ for k, v in [("entered", load_entered()), ("ver", 0), ("res", None), ("last_scan
 with st.sidebar:
     st.header("⚙️ Vốn & Ví Theo Dõi")
     wallet_in = st.text_input("Địa chỉ ví Whale", value=DEFAULT_WALLET).strip()
-    mult_in = st.number_input("Hệ số nhân vốn", min_value=0.0001, max_value=0.1, value=0.0010, step=0.0001, format="%.4f")
+    mult_in = st.number_input(
+        "Hệ số nhân vốn",
+        min_value=0.00005,
+        max_value=0.1,
+        value=DEFAULT_MULT,
+        step=0.00005,
+        format="%.5f",
+    )
     c1, c2 = st.columns(2)
-    min_in = c1.number_input("Min ($)", min_value=0.5, value=2.0, step=0.5)
-    cap_in = c2.number_input("Trần ($)", min_value=1.0, value=20.0, step=1.0)
+    min_in = c1.number_input("Min ($)", min_value=0.25, value=DEFAULT_MIN_BET, step=0.25, format="%.2f")
+    cap_in = c2.number_input("Trần ($)", min_value=1.0, value=DEFAULT_MAX_CAP, step=1.0, format="%.2f")
 
     tier1_kw_in = st.text_area(
         "Từ khóa giải Tier 1 (thêm giải mới tại đây)",
@@ -569,7 +585,7 @@ with st.sidebar:
     st.markdown(
         f"""
 - **Loại kèo:** Chỉ **Kèo chính BO3** *(bỏ kèo phụ, BO1, BO5)*
-- **Vốn ví gốc:** `${min_whale:,.0f} – ${max_whale:,.0f}` ➔ `${min_in:.0f} – ${cap_in:.0f}`
+- **Vốn ví gốc:** `${min_whale:,.0f} – ${max_whale:,.0f}` ➔ `${min_in:.2f} – ${cap_in:.2f}`
 - **Dải giá mua:** `35% – 70%` *(mở dải 50–60%)*
 - **Bảo vệ:** Chặn Live, Hedge 2 đầu, trượt giá > `2.5¢` & mua đuổi > `4h`
 """
@@ -603,9 +619,9 @@ with st.expander("📖 Xem nhanh cơ chế vận hành của Tool (Chỉ đọc)
     )
     g3.markdown(
         "**3. Lọc vốn & dải giá**\n"
-        "- Ví gốc phải giữ `≥ $2,000`\n"
+        f"- Ví gốc phải giữ `≥ ${min_whale:,.0f}`\n"
         "- Giá mua ví gốc trong `35¢ – 70¢`\n"
-        "- Giới hạn tối đa `$20 / trận`"
+        f"- Giới hạn tối đa `${cap_in:.2f} / trận`"
     )
     g4.markdown(
         "**4. Soi sổ lệnh báo cách vào**\n"
